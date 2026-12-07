@@ -3,4 +3,5 @@
 #define PJSUA_MAX_ACC 1
 #define PJSUA_MAX_CALLS 4
 #define PJMEDIA_HAS_VIDEO 0
+#define PJMEDIA_HAS_TEXT 0
 #define PJ_LOG_MAX_LEVEL 4

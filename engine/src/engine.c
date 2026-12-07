@@ -38,10 +38,14 @@
 #define SAMPLES_PER_FRAME (CLOCK_RATE / 50)
 #define MAX_LINE 16384
 
-/* IMS feature tags JUICE expects on the Contact of an MMTel voice client. */
-#define FEATURE_TAGS                                                       \
-    ";+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\""      \
-    ";+g.3gpp.iari-ref=\"urn%3Aurn-7%3A3gpp-application.ims.iari.rcs.jio.eucr\""
+/* IMS feature tags JUICE expects on an MMTel voice client.
+ * The MMTel service tag rides on every dialog Contact; the RCS application
+ * and telephony tags ride on REGISTER only. */
+#define DIALOG_FEATURE_TAGS                                                \
+    ";+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\""
+#define REG_FEATURE_TAGS                                                   \
+    ";+g.3gpp.iari-ref=\"urn%3Aurn-7%3A3gpp-application.ims.iari.rcs.jio.eucr\"" \
+    ";+g.gsma.rcs.telephony=\"none\""
 
 static struct engine {
     pj_pool_t *pool;
@@ -182,19 +186,35 @@ static void copy_str(char *dst, size_t size, const pj_str_t *src)
 }
 
 /* ------------------------------------------------------------------ */
-/* P-Access-Network-Info on every request                             */
+/* P-Access-Network-Info on every request and response                */
 /* ------------------------------------------------------------------ */
 
-static pj_status_t pani_on_tx_request(pjsip_tx_data *tdata)
+static pj_status_t pani_on_tx_msg(pjsip_tx_data *tdata)
 {
-    static const pj_str_t NAME = {"P-Access-Network-Info", 21};
+    static const pj_str_t PANI = {"P-Access-Network-Info", 21};
+    static const pj_str_t UA = {"User-Agent", 10};
 
-    /* Retransmissions and auth retries reuse the tdata, so add it once. */
-    if (g.pani[0] && !pjsip_msg_find_hdr_by_name(tdata->msg, &NAME, NULL)) {
+    /* 100 Trying is hop-by-hop and does not carry IMS access headers. */
+    if (tdata->msg->type == PJSIP_RESPONSE_MSG &&
+        tdata->msg->line.status.code == 100)
+        return PJ_SUCCESS;
+
+    /* Retransmissions and auth retries reuse the tdata, so add once. */
+    if (g.pani[0] && !pjsip_msg_find_hdr_by_name(tdata->msg, &PANI, NULL)) {
         pj_str_t value = pj_str(g.pani);
         pjsip_msg_add_hdr(tdata->msg,
                           (pjsip_hdr *)pjsip_generic_string_hdr_create(
-                              tdata->pool, &NAME, &value));
+                              tdata->pool, &PANI, &value));
+    }
+    /* PJSIP adds User-Agent to requests only; IMS responses (180, 200 OK)
+     * benefit from carrying it as well. */
+    if (tdata->msg->type == PJSIP_RESPONSE_MSG &&
+        !pjsip_msg_find_hdr_by_name(tdata->msg, &UA, NULL))
+    {
+        pj_str_t value = pj_str(USER_AGENT);
+        pjsip_msg_add_hdr(tdata->msg,
+                          (pjsip_hdr *)pjsip_generic_string_hdr_create(
+                              tdata->pool, &UA, &value));
     }
     return PJ_SUCCESS;
 }
@@ -207,8 +227,8 @@ static pjsip_module mod_pani = {
     PJSIP_MOD_PRIORITY_TRANSPORT_LAYER + 1,
     NULL, NULL, NULL, NULL,
     NULL, NULL,
-    &pani_on_tx_request,
-    NULL,
+    &pani_on_tx_msg,
+    &pani_on_tx_msg,
     NULL,
 };
 
@@ -442,16 +462,58 @@ static void set_muted(pj_bool_t muted)
     pjsua_conf_adjust_rx_level(0, muted ? 0.0f : 1.0f);
 }
 
+static void audio_call_setting(pjsua_call_setting *opt)
+{
+    pjsua_call_setting_default(opt);
+    opt->aud_cnt = 1;
+    opt->vid_cnt = 0;
+    opt->txt_cnt = 0;
+}
+
+static void format_hdr_tokens(const pjsip_msg *msg, pjsip_hdr_e type,
+                              char *out, size_t size)
+{
+    const pjsip_generic_array_hdr *hdr =
+        (const pjsip_generic_array_hdr *)pjsip_msg_find_hdr(msg, type, NULL);
+    size_t pos = 0;
+    unsigned i;
+
+    out[0] = '\0';
+    for (; hdr;
+         hdr = (const pjsip_generic_array_hdr *)pjsip_msg_find_hdr(
+             msg, type, hdr->next))
+    {
+        for (i = 0; i < hdr->count; i++) {
+            int n = snprintf(out + pos, size - pos, "%s%.*s",
+                             pos ? "," : "",
+                             (int)hdr->values[i].slen, hdr->values[i].ptr);
+            if (n < 0 || pos + (size_t)n >= size) return;
+            pos += (size_t)n;
+        }
+    }
+}
+
 static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
                              pjsip_rx_data *rdata)
 {
     static const pj_str_t PAI = {"P-Asserted-Identity", 19};
     pjsua_call_info ci;
+    pjsua_call_setting opt;
     pjsip_generic_string_hdr *pai;
     char number[sizeof(g.remote_number)], name[sizeof(g.remote_name)];
+    char req_hdr[128], sup_hdr[128];
+    const pjsip_rdata_sdp_info *sdp_info;
+    unsigned med_cnt = 0;
 
     PJ_UNUSED_ARG(acc_id);
     if (pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS) return;
+
+    format_hdr_tokens(rdata->msg_info.msg, PJSIP_H_REQUIRE, req_hdr, sizeof(req_hdr));
+    format_hdr_tokens(rdata->msg_info.msg, PJSIP_H_SUPPORTED, sup_hdr, sizeof(sup_hdr));
+    sdp_info = pjsip_rdata_get_sdp_info(rdata);
+    if (sdp_info && sdp_info->sdp) med_cnt = sdp_info->sdp->media_count;
+    logf_(3, "call %d incoming: require=[%s] supported=[%s] sdp_media=%u",
+          call_id, req_hdr, sup_hdr, med_cnt);
 
     /* IMS puts the trusted caller identity in P-Asserted-Identity. */
     pai = (pjsip_generic_string_hdr *)pjsip_msg_find_hdr_by_name(
@@ -476,7 +538,8 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
     snprintf(g.remote_number, sizeof(g.remote_number), "%s", number);
     snprintf(g.remote_name, sizeof(g.remote_name), "%s", name);
     emit_call(call_id, &ci);
-    pjsua_call_answer(call_id, 180, NULL, NULL);
+    audio_call_setting(&opt);
+    pjsua_call_answer2(call_id, &opt, 180, NULL, NULL);
     ring_start();
 }
 
@@ -490,6 +553,13 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
     if (g.call == PJSUA_INVALID_ID && g.dialing) g.call = call_id;
     if (call_id != g.call || pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS)
         return;
+
+    logf_(3, "call %d %s state=%s code=%d (%.*s)",
+          call_id,
+          ci.role == PJSIP_ROLE_UAC ? "out" : "in",
+          call_state_name(&ci),
+          ci.last_status,
+          (int)ci.last_status_text.slen, ci.last_status_text.ptr);
 
     switch (ci.state) {
     case PJSIP_INV_STATE_EARLY:
@@ -535,7 +605,23 @@ static void on_call_tsx_state(pjsua_call_id call_id, pjsip_transaction *tsx,
     pjsip_msg *msg;
     char text[160];
 
-    if (call_id != g.call || tsx->role != PJSIP_ROLE_UAS ||
+    if (call_id != g.call) return;
+
+    if (e->type == PJSIP_EVENT_TSX_STATE &&
+        (tsx->state == PJSIP_TSX_STATE_PROCEEDING ||
+         tsx->state == PJSIP_TSX_STATE_COMPLETED ||
+         tsx->state == PJSIP_TSX_STATE_CONFIRMED ||
+         tsx->state == PJSIP_TSX_STATE_TERMINATED))
+    {
+        logf_(3, "call %d tsx %s %.*s state=%s code=%d",
+              call_id,
+              tsx->role == PJSIP_ROLE_UAC ? "uac" : "uas",
+              (int)tsx->method.name.slen, tsx->method.name.ptr,
+              pjsip_tsx_state_str(tsx->state),
+              tsx->status_code);
+    }
+
+    if (tsx->role != PJSIP_ROLE_UAS ||
         tsx->method.id != PJSIP_CANCEL_METHOD ||
         e->type != PJSIP_EVENT_TSX_STATE ||
         e->body.tsx_state.type != PJSIP_EVENT_RX_MSG)
@@ -563,6 +649,9 @@ static void on_call_media_state(pjsua_call_id call_id)
     pjsua_call_info ci;
     pjsua_conf_port_id slot;
     pjsua_call_media_status status;
+    pjsua_stream_info si;
+    char local_buf[PJ_INET6_ADDRSTRLEN + 16] = "-";
+    char rem_buf[PJ_INET6_ADDRSTRLEN + 16] = "-";
 
     if (call_id != g.call || pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS)
         return;
@@ -571,9 +660,26 @@ static void on_call_media_state(pjsua_call_id call_id)
     if ((status == PJSUA_CALL_MEDIA_ACTIVE ||
          status == PJSUA_CALL_MEDIA_REMOTE_HOLD) && slot != PJSUA_INVALID_ID)
     {
+        ring_stop();
         ringback_stop();
         pjsua_conf_connect(slot, 0);
         pjsua_conf_connect(0, slot);
+    }
+    if (pjsua_call_get_stream_info(call_id, 0, &si) == PJ_SUCCESS &&
+        si.type == PJMEDIA_TYPE_AUDIO)
+    {
+        if (pj_sockaddr_has_addr(&si.info.aud.local_addr))
+            pj_sockaddr_print(&si.info.aud.local_addr, local_buf, sizeof(local_buf), 3);
+        if (pj_sockaddr_has_addr(&si.info.aud.rem_addr))
+            pj_sockaddr_print(&si.info.aud.rem_addr, rem_buf, sizeof(rem_buf), 3);
+        logf_(3, "call %d media status=%d codec=%.*s pt=%u/%u dir=%d local=%s remote=%s",
+              call_id, (int)status,
+              (int)si.info.aud.fmt.encoding_name.slen,
+              si.info.aud.fmt.encoding_name.ptr,
+              si.info.aud.rx_pt, si.info.aud.tx_pt,
+              (int)si.info.aud.dir, local_buf, rem_buf);
+    } else {
+        logf_(3, "call %d media status=%d", call_id, (int)status);
     }
     emit_call(call_id, &ci);
 }
@@ -737,18 +843,20 @@ static void cmd_register(int id, pj_json_elem *a, pj_pool_t *pool)
     cfg.cred_info[0].data_type = PJSIP_CRED_DATA_PLAIN_PASSWD;
     pj_strdup_with_null(pool, &cfg.cred_info[0].data, &password);
 
-    /* RFC 5626 with Jio's bare-UUID instance id. The instance parameter is
-     * also part of contact_params so INVITE and 200 OK Contacts carry it;
-     * see patches/pjproject-2.17-jio.patch. */
+    /* RFC 5626 with Jio's bare-UUID instance id. The instance parameter and
+     * MMTel tag are part of contact_params so INVITE and 200 OK Contacts carry
+     * them; the RCS tags ride on REGISTER via reg_contact_params. See
+     * patches/pjproject-2.17-jio.patch. */
     cfg.use_rfc5626 = PJ_TRUE;
     buf = (char *)pj_pool_alloc(pool, instance.slen + 3);
     len = snprintf(buf, instance.slen + 3, "<%.*s>", (int)instance.slen, instance.ptr);
     pj_strset(&cfg.rfc5626_instance_id, buf, len);
-    buf = (char *)pj_pool_alloc(pool, instance.slen + sizeof(FEATURE_TAGS) + 32);
-    len = snprintf(buf, instance.slen + sizeof(FEATURE_TAGS) + 32,
+    buf = (char *)pj_pool_alloc(pool, instance.slen + sizeof(DIALOG_FEATURE_TAGS) + 32);
+    len = snprintf(buf, instance.slen + sizeof(DIALOG_FEATURE_TAGS) + 32,
                    ";+sip.instance=\"<%.*s>\"%s",
-                   (int)instance.slen, instance.ptr, FEATURE_TAGS);
+                   (int)instance.slen, instance.ptr, DIALOG_FEATURE_TAGS);
     pj_strset(&cfg.contact_params, buf, len);
+    cfg.reg_contact_params = pj_str(REG_FEATURE_TAGS);
 
     cfg.transport_id = g.tls;
     cfg.reg_timeout = (unsigned)jint(a, "expires", 3600);
@@ -839,9 +947,7 @@ static void cmd_dial(int id, pj_json_elem *a, pj_pool_t *pool)
         return;
     }
 
-    pjsua_call_setting_default(&opt);
-    opt.aud_cnt = 1;
-    opt.vid_cnt = 0;
+    audio_call_setting(&opt);
     pjsua_msg_data_init(&msg);
     if (g.preferred_identity[0]) {
         ppi_value = pj_str(g.preferred_identity);
@@ -982,8 +1088,10 @@ static pj_bool_t handle_command(char *line, unsigned len)
         cmd_dial(id, root, pool);
     } else if (pj_strcmp2(&cmd, "answer") == 0) {
         if (require_call(id, root)) {
+            pjsua_call_setting opt;
+            audio_call_setting(&opt);
             ring_stop();
-            status = pjsua_call_answer(g.call, 200, NULL, NULL);
+            status = pjsua_call_answer2(g.call, &opt, 200, NULL, NULL);
             if (status != PJ_SUCCESS) reply_status(id, "answer", status);
             else reply_simple(id);
         }

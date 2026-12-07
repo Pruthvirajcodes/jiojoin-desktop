@@ -248,6 +248,7 @@ describe.skipIf(!runnable)("engine on the wire", () => {
       expect(contact).toContain(";reg-id=1");
       expect(contact).toContain('+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"');
       expect(contact).toContain('+g.3gpp.iari-ref="urn%3Aurn-7%3A3gpp-application.ims.iari.rcs.jio.eucr"');
+      expect(contact).toContain('+g.gsma.rcs.telephony="none"');
     }
     expect(header(registers[0]!, "authorization")).toBe("");
     const authorization = header(registers[1]!, "authorization");
@@ -299,6 +300,7 @@ describe.skipIf(!runnable)("engine on the wire", () => {
     expect(fmtp("AMR-WB/16000")).toBe("octet-align=1;mode-set=0,1,2,3,4,5,6,7,8");
     expect(fmtp("AMR/8000")).toBe("octet-align=1;mode-set=0,1,2,3,4,5,6,7");
     expect(sdp).not.toMatch(/crypto|RTP\/SAVP/);
+    expect(sdp).not.toMatch(/^m=text /m);
 
     // The ACK for the 486 carries the access-network header too.
     const ack = await gateway.next((message) => message.start.startsWith("ACK"));
@@ -344,6 +346,8 @@ describe.skipIf(!runnable)("engine on the wire", () => {
     expect(incoming).toMatchObject({ state: "incoming", number: "+919812345678", name: "Asha" });
     const ringing = await gateway.next((message) => message.start.startsWith("SIP/2.0 180"));
     expect(header(ringing, "call-id")).toBe("incoming-call-1");
+    expect(headers(ringing, "p-access-network-info")).toEqual([PANI]);
+    expect(header(ringing, "user-agent")).toMatch(/^JioJoinDesktop\/\S+ JUICEJSE\/\S+$/);
 
     await engine.request("hangup");
     const declined = await gateway.next(
@@ -364,6 +368,123 @@ describe.skipIf(!runnable)("engine on the wire", () => {
         event.event === "call" && event.direction === "in" && event.state === "ended",
     );
     expect(ended.number).toBe("+919812345678");
+  });
+
+  it("answers an incoming call with IMS headers and audio-only SDP, and reaches active on ACK", async () => {
+    const contact = /<([^>]+)>/.exec(
+      header(gateway.received.find((message) => message.start.startsWith("REGISTER"))!, "contact"),
+    )?.[1];
+    events.length = 0;
+    const offer = [
+      "v=0",
+      "o=gw 1 1 IN IP4 127.0.0.1",
+      "s=-",
+      "c=IN IP4 127.0.0.1",
+      "t=0 0",
+      "m=audio 40000 RTP/AVP 110 97",
+      "a=rtpmap:110 AMR-WB/16000",
+      "a=fmtp:110 octet-align=1;mode-set=0,1,2,3,4,5,6,7,8",
+      "a=rtpmap:97 telephone-event/16000",
+      "a=sendrecv",
+      "",
+    ].join("\r\n");
+    gateway.send(
+      [
+        `INVITE ${contact} SIP/2.0`,
+        `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-answer-1`,
+        "Max-Forwards: 70",
+        'From: <sip:+919812345678@xx.wln.ims.example.test;user=phone>;tag=gw-ans',
+        "To: <sip:+915550100123@xx.wln.ims.example.test;user=phone>",
+        "Call-ID: incoming-answer-1",
+        "CSeq: 1 INVITE",
+        "Require: 100rel",
+        `Contact: <sip:127.0.0.1:${gateway.port};transport=tls>`,
+        "Content-Type: application/sdp",
+      ],
+      offer,
+    );
+
+    const incoming = await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.direction === "in" && event.state === "incoming",
+    );
+    const ringing = await gateway.next(
+      (message) => message.start.startsWith("SIP/2.0 180") && header(message, "call-id") === "incoming-answer-1",
+    );
+    expect(headers(ringing, "p-access-network-info")).toEqual([PANI]);
+    expect(header(ringing, "require")).toContain("100rel");
+    const rseq = header(ringing, "rseq");
+    expect(rseq).not.toBe("");
+
+    // Acknowledge the reliable 180 with PRACK before answering.
+    gateway.send([
+      `PRACK ${contact} SIP/2.0`,
+      `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-prack-1`,
+      "Max-Forwards: 70",
+      "From: <sip:+919812345678@xx.wln.ims.example.test;user=phone>;tag=gw-ans",
+      `To: ${header(ringing, "to")}`,
+      "Call-ID: incoming-answer-1",
+      "CSeq: 2 PRACK",
+      `RAck: ${rseq} 1 INVITE`,
+    ]);
+    await gateway.next(
+      (message) =>
+        message.start.startsWith("SIP/2.0 200") &&
+        header(message, "call-id") === "incoming-answer-1" &&
+        header(message, "cseq") === "2 PRACK",
+    );
+
+    await engine.request("answer", { callId: incoming.callId });
+    await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.direction === "in" && event.state === "connecting",
+    );
+
+    const ok = await gateway.next(
+      (message) =>
+        message.start.startsWith("SIP/2.0 200") &&
+        header(message, "call-id") === "incoming-answer-1" &&
+        header(message, "cseq") === "1 INVITE",
+    );
+    expect(headers(ok, "p-access-network-info")).toEqual([PANI]);
+    expect(header(ok, "user-agent")).toMatch(/^JioJoinDesktop\/\S+ JUICEJSE\/\S+$/);
+    expect(header(ok, "contact")).toContain(INSTANCE);
+    expect(header(ok, "contact")).toContain('+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"');
+    expect(header(ok, "contact")).not.toContain("+g.3gpp.iari-ref=");
+    expect(ok.body).toMatch(/^c=IN IP4 127\.0\.0\.1\r$/m);
+    expect(ok.body).toMatch(/^m=audio \d+ RTP\/AVP 110 /m);
+    expect(ok.body).toContain("a=fmtp:110 octet-align=1;mode-set=0,1,2,3,4,5,6,7,8");
+    expect(ok.body).not.toMatch(/^m=text /m);
+
+    gateway.send([
+      `ACK ${contact} SIP/2.0`,
+      `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-ack-1`,
+      "Max-Forwards: 70",
+      "From: <sip:+919812345678@xx.wln.ims.example.test;user=phone>;tag=gw-ans",
+      `To: ${header(ok, "to")}`,
+      "Call-ID: incoming-answer-1",
+      "CSeq: 1 ACK",
+    ]);
+
+    const active = await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.direction === "in" && event.state === "active",
+    );
+    expect(active.codec).toBe("AMR-WB");
+
+    gateway.send([
+      `BYE ${contact} SIP/2.0`,
+      `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-bye-1`,
+      "Max-Forwards: 70",
+      "From: <sip:+919812345678@xx.wln.ims.example.test;user=phone>;tag=gw-ans",
+      `To: ${header(ok, "to")}`,
+      "Call-ID: incoming-answer-1",
+      "CSeq: 3 BYE",
+    ]);
+    await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.direction === "in" && event.state === "ended",
+    );
   });
 
   it("reports a ringing call that another device answered, so it isn't shown as missed", async () => {

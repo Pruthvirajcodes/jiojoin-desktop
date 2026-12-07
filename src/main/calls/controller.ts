@@ -38,6 +38,8 @@ export class CallsController {
   private call: CallInfo | null = null;
   /** The engine's id for the current call, so commands can't land on a different one. */
   private engineCallId: number | null = null;
+  /** Guards against duplicate Answer clicks while mic check / IPC is in flight. */
+  private answeringCallId: string | null = null;
   private endedByUser = false;
   private clearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -90,22 +92,27 @@ export class CallsController {
     const call = this.call;
     const callId = this.engineCallId;
     if (call?.state !== "incoming" || callId === null) return { ok: false, error: "There's no call to answer." };
-    // The first microphone prompt can take a while; the caller may hang up
-    // and someone else ring in the meantime.
-    const allowed = await this.deps.backend.ensureMicrophone();
-    if (this.call?.id !== call.id || this.call.state !== "incoming") {
-      return { ok: false, error: "The caller hung up." };
-    }
-    if (!allowed) {
-      log.warn("call", "answer blocked: microphone access denied");
-      return this.notice(MICROPHONE_HELP);
-    }
+    if (this.answeringCallId === call.id) return { ok: true };
+    this.answeringCallId = call.id;
     try {
+      // The first microphone prompt can take a while; the caller may hang up
+      // and someone else ring in the meantime.
+      const allowed = await this.deps.backend.ensureMicrophone();
+      if (this.call?.id !== call.id || this.call.state !== "incoming") {
+        return { ok: false, error: "The caller hung up." };
+      }
+      if (!allowed) {
+        log.warn("call", "answer blocked: microphone access denied");
+        return this.notice(MICROPHONE_HELP);
+      }
+      log.info("call", `answering incoming call (engine id ${callId})`);
       await this.deps.backend.engine.request("answer", { callId });
       return { ok: true };
     } catch (error) {
       log.warn("call", `answer failed: ${error instanceof Error ? error.message : String(error)}`);
       return this.notice("The call couldn't be answered.");
+    } finally {
+      if (this.answeringCallId === call.id) this.answeringCallId = null;
     }
   }
 
@@ -163,6 +170,7 @@ export class CallsController {
     if (!this.call || this.call.state === "ended") {
       if (event.direction !== "in" || event.state === "ended") return;
       this.endedByUser = false;
+      log.info("call", `incoming call ringing (engine id ${event.callId})`);
       this.setCall({
         id: randomUUID(),
         direction: "incoming",
@@ -187,6 +195,9 @@ export class CallsController {
     }
 
     const state = STATE_MAP[event.state];
+    if (state !== this.call.state) {
+      log.info("call", `${this.call.direction} call ${this.call.state} → ${state}`);
+    }
     this.setCall({
       ...this.call,
       state,
@@ -238,6 +249,7 @@ export class CallsController {
     });
 
     this.engineCallId = null;
+    this.answeringCallId = null;
     const ended: CallInfo = {
       ...call,
       state: "ended",

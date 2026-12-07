@@ -19,7 +19,7 @@ CACHE="$ENGINE_DIR/.cache"
 DEPS="$ENGINE_DIR/.deps/$TARGET"
 PREFIX="$DEPS/prefix"
 SRC="$DEPS/src"
-STAMP="$PREFIX/.built-v2"
+STAMP="$PREFIX/.built-v3"
 
 if [[ -f "$STAMP" && "${1:-}" != "--force" ]]; then
   echo "deps: already built for $TARGET ($PREFIX)"
