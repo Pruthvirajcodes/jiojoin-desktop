@@ -532,6 +532,121 @@ describe.skipIf(!runnable)("engine on the wire", () => {
     expect(ended.elsewhere).toBe(true);
   });
 
+  it("supports a second call-waiting incoming call with Alert-Info and decline without dropping call 1", async () => {
+    const contact = /<([^>]+)>/.exec(
+      header(gateway.received.find((message) => message.start.startsWith("REGISTER"))!, "contact"),
+    )?.[1];
+    events.length = 0;
+    const offer = [
+      "v=0",
+      "o=gw 1 1 IN IP4 127.0.0.1",
+      "s=-",
+      "c=IN IP4 127.0.0.1",
+      "t=0 0",
+      "m=audio 40000 RTP/AVP 110",
+      "a=rtpmap:110 AMR-WB/16000",
+      "a=fmtp:110 octet-align=1;mode-set=0,1,2,3,4,5,6,7,8",
+      "a=sendrecv",
+      "",
+    ].join("\r\n");
+
+    // Establish call 1
+    gateway.send(
+      [
+        `INVITE ${contact} SIP/2.0`,
+        `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-cw-1`,
+        "Max-Forwards: 70",
+        "From: <sip:+919800000001@xx.wln.ims.example.test>;tag=gw-cw1",
+        "To: <sip:+915550100123@xx.wln.ims.example.test>",
+        "Call-ID: cw-call-1",
+        "CSeq: 1 INVITE",
+        `Contact: <sip:127.0.0.1:${gateway.port};transport=tls>`,
+        "Content-Type: application/sdp",
+      ],
+      offer,
+    );
+    const call1 = await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.state === "incoming" && event.number === "+919800000001",
+    );
+    await engine.request("answer", { callId: call1.callId });
+    const ok1 = await gateway.next(
+      (message) => message.start.startsWith("SIP/2.0 200") && header(message, "call-id") === "cw-call-1",
+    );
+    gateway.send([
+      `ACK ${contact} SIP/2.0`,
+      `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-cw-ack1`,
+      "Max-Forwards: 70",
+      "From: <sip:+919800000001@xx.wln.ims.example.test>;tag=gw-cw1",
+      `To: ${header(ok1, "to")}`,
+      "Call-ID: cw-call-1",
+      "CSeq: 1 ACK",
+    ]);
+    await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.callId === call1.callId && event.state === "active",
+    );
+
+    // Second incoming call arrives while call 1 is active → 180 with Alert-Info call-waiting!
+    gateway.send(
+      [
+        `INVITE ${contact} SIP/2.0`,
+        `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-cw-2`,
+        "Max-Forwards: 70",
+        "From: <sip:+919800000002@xx.wln.ims.example.test>;tag=gw-cw2",
+        "To: <sip:+915550100123@xx.wln.ims.example.test>",
+        "Call-ID: cw-call-2",
+        "CSeq: 1 INVITE",
+        `Contact: <sip:127.0.0.1:${gateway.port};transport=tls>`,
+        "Content-Type: application/sdp",
+      ],
+      offer,
+    );
+    const call2 = await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.waiting === true && event.number === "+919800000002",
+    );
+    expect(call2.secondary).toBe(true);
+    const cw180 = await gateway.next(
+      (message) => message.start.startsWith("SIP/2.0 180") && header(message, "call-id") === "cw-call-2",
+    );
+    expect(header(cw180, "alert-info")).toBe("<urn:alert:service:call-waiting>");
+
+    // Decline call 2 while call 1 stays up
+    await engine.request("hangup", { callId: call2.callId });
+    const cwDecline = await gateway.next(
+      (message) => message.start.startsWith("SIP/2.0 603") && header(message, "call-id") === "cw-call-2",
+    );
+    gateway.send([
+      `ACK ${contact} SIP/2.0`,
+      `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-cw-2`,
+      "Max-Forwards: 70",
+      "From: <sip:+919800000002@xx.wln.ims.example.test>;tag=gw-cw2",
+      `To: ${header(cwDecline, "to")}`,
+      "Call-ID: cw-call-2",
+      "CSeq: 1 ACK",
+    ]);
+    await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.callId === call2.callId && event.state === "ended",
+    );
+
+    // Cleanly end call 1
+    gateway.send([
+      `BYE ${contact} SIP/2.0`,
+      `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-cw-bye1`,
+      "Max-Forwards: 70",
+      "From: <sip:+919800000001@xx.wln.ims.example.test>;tag=gw-cw1",
+      `To: ${header(ok1, "to")}`,
+      "Call-ID: cw-call-1",
+      "CSeq: 2 BYE",
+    ]);
+    await nextEvent(
+      (event): event is Extract<EngineEvent, { event: "call" }> =>
+        event.event === "call" && event.callId === call1.callId && event.state === "ended",
+    );
+  });
+
   it("sends nothing to a TLS server whose certificate does not name the router", async () => {
     const impostor = new FakeGateway(otherIdentity!);
     await impostor.listen();
