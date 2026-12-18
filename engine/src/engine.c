@@ -28,6 +28,10 @@
 #else
 #  include <unistd.h>
 #endif
+#ifdef __APPLE__
+#  include <CoreAudio/CoreAudio.h>
+#  include <CoreFoundation/CoreFoundation.h>
+#endif
 
 #include "jsonout.h"
 
@@ -67,11 +71,19 @@ static struct engine {
     /* The gateway cancelled a ringing call because another device answered. */
     pj_bool_t answered_elsewhere;
 
-    pjmedia_port *ring_port, *ringback_port, *test_port, *null_port;
-    pjsua_conf_port_id ring_slot, ringback_slot, test_slot, null_slot;
-    pj_bool_t ring_on, ringback_on, meter_on, muted;
-    uintptr_t meter_gen, test_tone_gen;
+    /* Secondary call slot for call waiting / hold-and-swap (JUICE allows 2). */
+    pjsua_call_id second_call;
+    pj_bool_t second_waiting;
+    char second_number[96];
+    char second_name[128];
+    pj_bool_t second_elsewhere;
+
+    pjmedia_port *ring_port, *ringback_port, *waiting_port, *test_port, *null_port;
+    pjsua_conf_port_id ring_slot, ringback_slot, waiting_slot, test_slot, null_slot;
+    pj_bool_t ring_on, ringback_on, waiting_on, meter_on, muted;
+    uintptr_t meter_gen, test_tone_gen, ca_change_gen;
     pj_bool_t sw_echo;
+    pj_bool_t ca_listening;
 
     char input_name[PJMEDIA_AUD_DEV_INFO_NAME_LEN];
     char output_name[PJMEDIA_AUD_DEV_INFO_NAME_LEN];
@@ -356,6 +368,25 @@ static void ringback_stop(void)
     tone_stop(g.ringback_port, g.ringback_slot);
 }
 
+static void waiting_beep_start(void)
+{
+    /* Subtle 440 Hz call-waiting double beep every 4 s. */
+    static const pjmedia_tone_desc tones[] = {
+        {440, 0, 120, 120, 5000, 0},
+        {440, 0, 120, 3640, 5000, 0},
+    };
+    if (g.waiting_on) return;
+    g.waiting_on = PJ_TRUE;
+    tone_start(g.waiting_port, g.waiting_slot, tones, PJ_ARRAY_SIZE(tones), PJ_TRUE);
+}
+
+static void waiting_beep_stop(void)
+{
+    if (!g.waiting_on) return;
+    g.waiting_on = PJ_FALSE;
+    tone_stop(g.waiting_port, g.waiting_slot);
+}
+
 static void test_tone_done(void *user_data)
 {
     uintptr_t gen = (uintptr_t)user_data;
@@ -472,6 +503,168 @@ static pj_status_t on_aud_dev_event(pjmedia_event *event, void *user_data)
     return PJ_SUCCESS;
 }
 
+#ifdef __APPLE__
+static const char *ca_transport_label(UInt32 transport)
+{
+    switch (transport) {
+    case kAudioDeviceTransportTypeBuiltIn: return "builtin";
+    case kAudioDeviceTransportTypeBluetooth:
+    case kAudioDeviceTransportTypeBluetoothLE: return "bluetooth";
+    case kAudioDeviceTransportTypeUSB: return "usb";
+    case kAudioDeviceTransportTypeVirtual: return "virtual";
+    case kAudioDeviceTransportTypeAggregate: return "aggregate";
+    case kAudioDeviceTransportTypeHDMI:
+    case kAudioDeviceTransportTypeDisplayPort: return "hdmi";
+    default: return "other";
+    }
+}
+
+static void ca_device_meta(const char *name, const char **transport_out, int *rate_out)
+{
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    AudioDeviceID devs[64];
+    unsigned i, count;
+
+    *transport_out = NULL;
+    *rate_out = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr ||
+        size == 0)
+        return;
+    count = (unsigned)(size / sizeof(AudioDeviceID));
+    if (count > 64) { count = 64; size = count * sizeof(AudioDeviceID); }
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, devs) != noErr)
+        return;
+
+    for (i = 0; i < count; i++) {
+        CFStringRef cf_name = NULL;
+        UInt32 nsize = sizeof(cf_name);
+        AudioObjectPropertyAddress naddr = {
+            kAudioObjectPropertyName,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        char buf[256];
+        if (AudioObjectGetPropertyData(devs[i], &naddr, 0, NULL, &nsize, &cf_name) != noErr ||
+            !cf_name)
+            continue;
+        buf[0] = '\0';
+        CFStringGetCString(cf_name, buf, sizeof(buf), kCFStringEncodingUTF8);
+        CFRelease(cf_name);
+        if (strcmp(buf, name) == 0) {
+            UInt32 transport = 0, tsize = sizeof(transport);
+            Float64 rate = 0;
+            UInt32 rsize = sizeof(rate);
+            AudioObjectPropertyAddress taddr = {
+                kAudioDevicePropertyTransportType,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectPropertyAddress raddr = {
+                kAudioDevicePropertyNominalSampleRate,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectGetPropertyData(devs[i], &taddr, 0, NULL, &tsize, &transport) == noErr)
+                *transport_out = ca_transport_label(transport);
+            if (AudioObjectGetPropertyData(devs[i], &raddr, 0, NULL, &rsize, &rate) == noErr)
+                *rate_out = (int)rate;
+            return;
+        }
+    }
+}
+
+static void ca_change_debounced(void *user_data)
+{
+    uintptr_t gen = (uintptr_t)user_data;
+    jb b;
+
+    state_lock();
+    if (gen != g.ca_change_gen) {
+        state_unlock();
+        return;
+    }
+    state_unlock();
+
+    jb_init(&b);
+    jb_str(&b, "event", "devicesChanged", -1);
+    emit(&b);
+
+    /* If following System default while audio is live (e.g. putting AirPods in
+     * mid-call), reopen the sound port so CoreAudio follows the new route. */
+    if (!g.input_name[0] && !g.output_name[0] && pjsua_snd_is_active()) {
+        logf_(3, "CoreAudio route changed while using system default; reopening audio");
+        pjmedia_aud_dev_refresh();
+        if (apply_devices(PJ_TRUE) != PJ_SUCCESS) {
+            logf_(2, "failed to follow new CoreAudio default route");
+        }
+    }
+}
+
+static OSStatus ca_property_listener(AudioObjectID inObjectID,
+                                     UInt32 inNumberAddresses,
+                                     const AudioObjectPropertyAddress inAddresses[],
+                                     void *inClientData)
+{
+    uintptr_t gen;
+    PJ_UNUSED_ARG(inObjectID);
+    PJ_UNUSED_ARG(inNumberAddresses);
+    PJ_UNUSED_ARG(inAddresses);
+    PJ_UNUSED_ARG(inClientData);
+    state_lock();
+    gen = ++g.ca_change_gen;
+    state_unlock();
+    pjsua_schedule_timer2(&ca_change_debounced, (void *)gen, 250);
+    return noErr;
+}
+
+static void ca_listen_start(void)
+{
+    static const AudioObjectPropertySelector selectors[] = {
+        kAudioHardwarePropertyDevices,
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioHardwarePropertyDefaultInputDevice,
+    };
+    unsigned i;
+    if (g.ca_listening || getenv("JIOJOIN_ENGINE_NULL_AUDIO")) return;
+    for (i = 0; i < PJ_ARRAY_SIZE(selectors); i++) {
+        AudioObjectPropertyAddress addr = {
+            selectors[i],
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                       &ca_property_listener, NULL);
+    }
+    g.ca_listening = PJ_TRUE;
+}
+
+static void ca_listen_stop(void)
+{
+    static const AudioObjectPropertySelector selectors[] = {
+        kAudioHardwarePropertyDevices,
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioHardwarePropertyDefaultInputDevice,
+    };
+    unsigned i;
+    if (!g.ca_listening) return;
+    for (i = 0; i < PJ_ARRAY_SIZE(selectors); i++) {
+        AudioObjectPropertyAddress addr = {
+            selectors[i],
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr,
+                                          &ca_property_listener, NULL);
+    }
+    g.ca_listening = PJ_FALSE;
+}
+#endif
+
 static void meter_tick(void *user_data)
 {
     uintptr_t gen = (uintptr_t)user_data;
@@ -560,13 +753,22 @@ static void emit_call(pjsua_call_id call_id, const pjsua_call_info *ci)
     unsigned med_idx = 0;
     pjsua_call_media_status media = audio_status(ci, NULL, &med_idx);
     char number[sizeof(g.remote_number)], name[sizeof(g.remote_name)];
-    pj_bool_t muted, elsewhere;
+    pj_bool_t muted, elsewhere, is_second, waiting;
 
     state_lock();
-    snprintf(number, sizeof(number), "%s", g.remote_number);
-    snprintf(name, sizeof(name), "%s", g.remote_name);
+    is_second = (call_id == g.second_call);
+    if (is_second) {
+        snprintf(number, sizeof(number), "%s", g.second_number);
+        snprintf(name, sizeof(name), "%s", g.second_name);
+        elsewhere = g.second_elsewhere;
+        waiting = g.second_waiting;
+    } else {
+        snprintf(number, sizeof(number), "%s", g.remote_number);
+        snprintf(name, sizeof(name), "%s", g.remote_name);
+        elsewhere = g.answered_elsewhere;
+        waiting = PJ_FALSE;
+    }
     muted = g.muted;
-    elsewhere = g.answered_elsewhere;
     state_unlock();
 
     jb_init(&b);
@@ -581,6 +783,8 @@ static void emit_call(pjsua_call_id call_id, const pjsua_call_info *ci)
     jb_bool(&b, "held", media == PJSUA_CALL_MEDIA_LOCAL_HOLD);
     jb_bool(&b, "remoteHeld", media == PJSUA_CALL_MEDIA_REMOTE_HOLD);
     jb_bool(&b, "muted", muted);
+    if (is_second) jb_bool(&b, "secondary", PJ_TRUE);
+    if (waiting) jb_bool(&b, "waiting", PJ_TRUE);
     if (ci->state == PJSIP_INV_STATE_DISCONNECTED && elsewhere)
         jb_bool(&b, "elsewhere", PJ_TRUE);
     if (media == PJSUA_CALL_MEDIA_ACTIVE) {
@@ -664,15 +868,40 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
 
     state_lock();
     if (g.call != PJSUA_INVALID_ID || g.dialing) {
-        jb b;
-        state_unlock();
-        pjsua_call_answer(call_id, 486, NULL, NULL);
-        jb_init(&b);
-        jb_str(&b, "event", "busyReject", -1);
-        jb_str(&b, "number", number, -1);
-        jb_str(&b, "name", name, -1);
-        emit(&b);
-        return;
+        /* JUICE supports 2 simultaneous calls (call waiting). Accept a 2nd
+         * incoming call while a primary call is active unless we're mid-dial
+         * or already tracking a second call. */
+        if (g.call != PJSUA_INVALID_ID && !g.dialing && g.second_call == PJSUA_INVALID_ID) {
+            pjsua_msg_data msg;
+            pjsip_generic_string_hdr alert_hdr;
+            pj_str_t alert_name = pj_str("Alert-Info");
+            pj_str_t alert_val = pj_str("<urn:alert:service:call-waiting>");
+            g.second_call = call_id;
+            g.second_waiting = PJ_TRUE;
+            g.second_elsewhere = PJ_FALSE;
+            snprintf(g.second_number, sizeof(g.second_number), "%s", number);
+            snprintf(g.second_name, sizeof(g.second_name), "%s", name);
+            state_unlock();
+            emit_call(call_id, &ci);
+            audio_call_setting(&opt);
+            pjsua_msg_data_init(&msg);
+            pjsip_generic_string_hdr_init2(&alert_hdr, &alert_name, &alert_val);
+            pj_list_push_back(&msg.hdr_list, &alert_hdr);
+            pjsua_call_answer2(call_id, &opt, 180, NULL, &msg);
+            waiting_beep_start();
+            return;
+        }
+        {
+            jb b;
+            state_unlock();
+            pjsua_call_answer(call_id, 486, NULL, NULL);
+            jb_init(&b);
+            jb_str(&b, "event", "busyReject", -1);
+            jb_str(&b, "number", number, -1);
+            jb_str(&b, "name", name, -1);
+            emit(&b);
+            return;
+        }
     }
 
     g.call = call_id;
@@ -689,16 +918,17 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
 static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
 {
     pjsua_call_info ci;
-    pj_bool_t ours;
+    pj_bool_t is_primary, is_second;
 
     PJ_UNUSED_ARG(e);
     /* The first state change of an outgoing call arrives inside
      * pjsua_call_make_call(), before it has returned the call id. */
     state_lock();
     if (g.call == PJSUA_INVALID_ID && g.dialing) g.call = call_id;
-    ours = (call_id == g.call);
+    is_primary = (call_id == g.call);
+    is_second = (call_id == g.second_call);
     state_unlock();
-    if (!ours || pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS)
+    if ((!is_primary && !is_second) || pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS)
         return;
 
     logf_(3, "call %d %s state=%s code=%d (%.*s)",
@@ -711,7 +941,7 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
     switch (ci.state) {
     case PJSIP_INV_STATE_EARLY:
         /* 180 without early media: play ringback locally. */
-        if (ci.role == PJSIP_ROLE_UAC && ci.last_status == 180 &&
+        if (is_primary && ci.role == PJSIP_ROLE_UAC && ci.last_status == 180 &&
             audio_status(&ci, NULL, NULL) != PJSUA_CALL_MEDIA_ACTIVE)
         {
             ringback_start();
@@ -719,12 +949,20 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
         break;
     case PJSIP_INV_STATE_CONNECTING:
     case PJSIP_INV_STATE_CONFIRMED:
-        ring_stop();
-        ringback_stop();
+        if (is_primary) {
+            ring_stop();
+            ringback_stop();
+        } else {
+            waiting_beep_stop();
+        }
         break;
     case PJSIP_INV_STATE_DISCONNECTED:
-        ring_stop();
-        ringback_stop();
+        if (is_primary) {
+            ring_stop();
+            ringback_stop();
+        } else {
+            waiting_beep_stop();
+        }
         break;
     default:
         break;
@@ -733,14 +971,46 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
     emit_call(call_id, &ci);
 
     if (ci.state == PJSIP_INV_STATE_DISCONNECTED) {
+        pjsua_call_id promoted = PJSUA_INVALID_ID;
+        pj_bool_t promoted_waiting = PJ_FALSE;
         state_lock();
         if (g.call == call_id) {
-            g.call = PJSUA_INVALID_ID;
-            g.answered_elsewhere = PJ_FALSE;
-            g.remote_number[0] = g.remote_name[0] = '\0';
+            if (g.second_call != PJSUA_INVALID_ID) {
+                /* Promote waiting or held secondary call into primary slot. */
+                g.call = g.second_call;
+                snprintf(g.remote_number, sizeof(g.remote_number), "%s", g.second_number);
+                snprintf(g.remote_name, sizeof(g.remote_name), "%s", g.second_name);
+                g.answered_elsewhere = g.second_elsewhere;
+                promoted = g.call;
+                promoted_waiting = g.second_waiting;
+                g.second_call = PJSUA_INVALID_ID;
+                g.second_waiting = PJ_FALSE;
+                g.second_elsewhere = PJ_FALSE;
+                g.second_number[0] = g.second_name[0] = '\0';
+            } else {
+                g.call = PJSUA_INVALID_ID;
+                g.answered_elsewhere = PJ_FALSE;
+                g.remote_number[0] = g.remote_name[0] = '\0';
+            }
+        } else if (g.second_call == call_id) {
+            g.second_call = PJSUA_INVALID_ID;
+            g.second_waiting = PJ_FALSE;
+            g.second_elsewhere = PJ_FALSE;
+            g.second_number[0] = g.second_name[0] = '\0';
         }
         state_unlock();
-        set_muted(PJ_FALSE);
+        if (promoted != PJSUA_INVALID_ID) {
+            pjsua_call_info pci;
+            if (promoted_waiting) {
+                waiting_beep_stop();
+                ring_start();
+            }
+            if (pjsua_call_get_info(promoted, &pci) == PJ_SUCCESS) {
+                emit_call(promoted, &pci);
+            }
+        } else if (is_primary) {
+            set_muted(PJ_FALSE);
+        }
     }
 }
 
@@ -759,7 +1029,7 @@ static void on_call_tsx_state(pjsua_call_id call_id, pjsip_transaction *tsx,
     pj_bool_t ours;
 
     state_lock();
-    ours = (call_id == g.call);
+    ours = (call_id == g.call || call_id == g.second_call);
     state_unlock();
     if (!ours) return;
 
@@ -796,6 +1066,7 @@ static void on_call_tsx_state(pjsua_call_id call_id, pjsip_transaction *tsx,
         if (strstr(text, "cause=200") || strstr(text, "completed elsewhere")) {
             state_lock();
             if (g.call == call_id) g.answered_elsewhere = PJ_TRUE;
+            else if (g.second_call == call_id) g.second_elsewhere = PJ_TRUE;
             state_unlock();
             break;
         }
@@ -814,7 +1085,7 @@ static void on_call_media_state(pjsua_call_id call_id)
     pj_bool_t ours;
 
     state_lock();
-    ours = (call_id == g.call);
+    ours = (call_id == g.call || call_id == g.second_call);
     state_unlock();
     if (!ours || pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS)
         return;
@@ -1168,6 +1439,15 @@ static void cmd_devices(int id)
         jb_str(&b, "name", info[i].name, -1);
         jb_int(&b, "inputs", (long)info[i].input_count);
         jb_int(&b, "outputs", (long)info[i].output_count);
+#ifdef __APPLE__
+        {
+            const char *transport = NULL;
+            int rate = 0;
+            ca_device_meta(info[i].name, &transport, &rate);
+            if (transport) jb_str(&b, "transport", transport, -1);
+            if (rate > 0) jb_int(&b, "sampleRate", rate);
+        }
+#endif
         jb_close(&b, '}');
     }
     jb_close(&b, ']');
@@ -1233,18 +1513,47 @@ static void cmd_test_tone(int id)
 
 static pj_bool_t require_call(int id, pj_json_elem *a, pjsua_call_id *out_call)
 {
-    pjsua_call_id active;
+    pjsua_call_id active, second;
     int call_id;
     state_lock();
     active = g.call;
+    second = g.second_call;
     state_unlock();
     call_id = jint(a, "callId", active);
-    if (active == PJSUA_INVALID_ID || call_id != active) {
-        reply_error(id, "no such call");
-        return PJ_FALSE;
+    if (call_id != PJSUA_INVALID_ID && (call_id == active || call_id == second)) {
+        if (out_call) *out_call = (pjsua_call_id)call_id;
+        return PJ_TRUE;
     }
-    if (out_call) *out_call = active;
-    return PJ_TRUE;
+    reply_error(id, "no such call");
+    return PJ_FALSE;
+}
+
+static void swap_call_slots(void)
+{
+    pjsua_call_id tmp_id;
+    char tmp_num[sizeof(g.remote_number)];
+    char tmp_name[sizeof(g.remote_name)];
+    pj_bool_t tmp_else;
+
+    state_lock();
+    tmp_id = g.call;
+    g.call = g.second_call;
+    g.second_call = tmp_id;
+
+    memcpy(tmp_num, g.remote_number, sizeof(tmp_num));
+    memcpy(g.remote_number, g.second_number, sizeof(g.remote_number));
+    memcpy(g.second_number, tmp_num, sizeof(g.second_number));
+
+    memcpy(tmp_name, g.remote_name, sizeof(tmp_name));
+    memcpy(g.remote_name, g.second_name, sizeof(g.remote_name));
+    memcpy(g.second_name, tmp_name, sizeof(g.second_name));
+
+    tmp_else = g.answered_elsewhere;
+    g.answered_elsewhere = g.second_elsewhere;
+    g.second_elsewhere = tmp_else;
+
+    g.second_waiting = PJ_FALSE;
+    state_unlock();
 }
 
 /* Returns PJ_TRUE when the engine should shut down. */
@@ -1284,17 +1593,57 @@ static pj_bool_t handle_command(char *line, unsigned len)
         pjsua_call_id cid;
         if (require_call(id, root, &cid)) {
             pjsua_call_setting opt;
+            pjsua_call_id prev_primary = PJSUA_INVALID_ID;
+            pj_bool_t answering_waiting = PJ_FALSE;
+            state_lock();
+            if (cid == g.second_call && g.second_waiting) {
+                answering_waiting = PJ_TRUE;
+                prev_primary = g.call;
+            }
+            state_unlock();
+            if (answering_waiting) {
+                waiting_beep_stop();
+                if (prev_primary != PJSUA_INVALID_ID) {
+                    pjsua_call_set_hold(prev_primary, NULL);
+                }
+                swap_call_slots();
+            } else {
+                ring_stop();
+            }
             audio_call_setting(&opt);
-            ring_stop();
             status = pjsua_call_answer2(cid, &opt, 200, NULL, NULL);
             if (status != PJ_SUCCESS) reply_status(id, "answer", status);
+            else reply_simple(id);
+        }
+    } else if (pj_strcmp2(&cmd, "swap") == 0) {
+        pjsua_call_id cur_primary, cur_second;
+        pj_bool_t waiting;
+        state_lock();
+        cur_primary = g.call;
+        cur_second = g.second_call;
+        waiting = g.second_waiting;
+        state_unlock();
+        if (cur_primary == PJSUA_INVALID_ID || cur_second == PJSUA_INVALID_ID || waiting) {
+            reply_error(id, "no held call to swap");
+        } else {
+            pjsua_call_set_hold(cur_primary, NULL);
+            swap_call_slots();
+            status = pjsua_call_reinvite(cur_second, PJSUA_CALL_UNHOLD, NULL);
+            if (status != PJ_SUCCESS) reply_status(id, "swap", status);
             else reply_simple(id);
         }
     } else if (pj_strcmp2(&cmd, "hangup") == 0) {
         pjsua_call_id cid;
         if (require_call(id, root, &cid)) {
-            ring_stop();
-            ringback_stop();
+            pj_bool_t is_second;
+            state_lock();
+            is_second = (cid == g.second_call);
+            state_unlock();
+            if (is_second) waiting_beep_stop();
+            else {
+                ring_stop();
+                ringback_stop();
+            }
             status = pjsua_call_hangup(cid, 0, NULL, NULL);
             if (status != PJ_SUCCESS) reply_status(id, "hangup", status);
             else reply_simple(id);
@@ -1429,6 +1778,7 @@ static pj_status_t engine_start(void)
     setup_codecs();
     tone_create("ring", &g.ring_port, &g.ring_slot);
     tone_create("ringback", &g.ringback_port, &g.ringback_slot);
+    tone_create("waiting", &g.waiting_port, &g.waiting_slot);
     tone_create("test", &g.test_port, &g.test_slot);
     g.null_slot = PJSUA_INVALID_ID;
     if (pjmedia_null_port_create(g.pool, CLOCK_RATE, 1, SAMPLES_PER_FRAME, 16,
@@ -1442,6 +1792,9 @@ static pj_status_t engine_start(void)
     if (pjmedia_event_mgr_instance()) {
         pjmedia_event_subscribe(NULL, &on_aud_dev_event, NULL, NULL);
     }
+#ifdef __APPLE__
+    ca_listen_start();
+#endif
     return PJ_SUCCESS;
 }
 
@@ -1472,6 +1825,7 @@ int main(int argc, char **argv)
     g.acc = PJSUA_INVALID_ID;
     g.tls = PJSUA_INVALID_ID;
     g.call = PJSUA_INVALID_ID;
+    g.second_call = PJSUA_INVALID_ID;
     pj_log_set_log_func(&log_cb);
     pj_log_set_level(3);
 
@@ -1505,6 +1859,9 @@ int main(int argc, char **argv)
     }
 
     g.meter_on = PJ_FALSE;
+#ifdef __APPLE__
+    ca_listen_stop();
+#endif
     pjsua_call_hangup_all();
     pjsua_destroy();
     return 0;

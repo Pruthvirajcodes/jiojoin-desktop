@@ -35,11 +35,16 @@ export type EngineEvent =
       remoteHeld: boolean;
       muted: boolean;
       codec?: string;
+      /** True when this event describes the second (waiting or held) call slot. */
+      secondary?: boolean;
+      /** True while the second incoming call is ringing as call waiting. */
+      waiting?: boolean;
       /** On "ended": the gateway cancelled the ringing because another device answered. */
       elsewhere?: boolean;
     }
   | { event: "busyReject"; number: string; name: string }
   | { event: "audioError"; error: string }
+  | { event: "devicesChanged" }
   | { event: "level"; mic: number; speaker: number };
 
 export class EngineError extends Error {
