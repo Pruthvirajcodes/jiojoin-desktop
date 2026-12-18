@@ -29,6 +29,12 @@ describe("provisioning request", () => {
     expect(query.get("terminal_model")).toBe("Study-Mac");
   });
 
+  it("supports op_type=remove for de-whitelisting", () => {
+    const query = new URL(`https://router${buildProvisioningPath(identity, "remove")}`).searchParams;
+    expect(query.get("op_type")).toBe("remove");
+    expect(query.get("mac_address")).toBe(identity.deviceId);
+  });
+
   it("leaves op_type out of a plain refresh so it can never trigger an OTP text", () => {
     const query = new URL(`https://router${buildProvisioningPath(identity)}`).searchParams;
     expect(query.has("op_type")).toBe(false);
@@ -112,6 +118,13 @@ describe("provisioning reply", () => {
     expect(parseProvisioningReply({ status: 200, headers: {}, body: partial }).kind).toBe("rejected");
     // An error page is never read as "not authorised".
     expect(parseProvisioningReply({ status: 503, headers: {}, body: unauthorised }).kind).toBe("rejected");
+  });
+
+  it("treats HTTP 407 as 'not on the whitelist', matching JUICE ConfigCurlDefaultWhitelistHandler", () => {
+    expect(parseProvisioningReply({ status: 407, headers: {}, body: "" })).toEqual({ kind: "not-authorised" });
+    expect(parseProvisioningReply({ status: 407, headers: {}, body: "Proxy Authentication Required" })).toEqual({
+      kind: "not-authorised",
+    });
   });
 
   it("classifies anything else as a rejection", () => {

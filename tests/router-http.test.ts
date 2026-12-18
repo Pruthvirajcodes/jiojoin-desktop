@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { RouterHttpError, requestOverTls, routerRequest } from "../src/main/router/http";
+import { RouterHttpError, parseRawReply, requestOverTls, routerRequest } from "../src/main/router/http";
 import { parseProvisioningReply } from "../src/main/router/provisioning";
 
 /**
@@ -160,6 +160,21 @@ describe.skipIf(!routerIdentity || !otherIdentity)("router HTTPS transport", () 
       await expect(attempt).rejects.toBeInstanceOf(RouterHttpError);
       await expect(attempt).rejects.toMatchObject({ code: "not-private" });
     }
+  });
+
+  it("distinguishes incomplete headers/Content-Length bodies from EOF-delimited replies", () => {
+    expect(parseRawReply(Buffer.from("HTTP/1.1 200 OK\r\nContent-Len"), "GET", false)).toBe("incomplete");
+    expect(parseRawReply(Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort"), "GET", false)).toBe(
+      "incomplete",
+    );
+    expect(parseRawReply(Buffer.from("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<ok/>"), "GET", false)).toBe(
+      "awaiting-eof",
+    );
+    expect(parseRawReply(Buffer.from("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<ok/>"), "GET", true)).toEqual({
+      status: 200,
+      headers: { "content-type": "text/xml" },
+      body: "<ok/>",
+    });
   });
 
   it("reports a router whose calling service refuses connections", async () => {

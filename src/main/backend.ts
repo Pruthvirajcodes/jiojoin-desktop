@@ -1,3 +1,4 @@
+import type { RouterOntStatus } from "@shared/types";
 import type { Engine } from "./engine/process";
 import { log } from "./logger";
 import type { DiscoveryDeps } from "./router/discovery";
@@ -20,6 +21,8 @@ export interface Backend {
     cookie?: string;
   }): Promise<RouterResponse>;
   localAddressFor(routerAddress: string): Promise<string>;
+  /** Best-effort read-only router ONT status from HTTPS 7443. */
+  fetchOntStatus?(routerAddress: string): Promise<RouterOntStatus | null>;
   engine: Engine;
   /** Resolves false when the OS denies microphone access. */
   ensureMicrophone(): Promise<boolean>;
@@ -49,6 +52,28 @@ export async function enrolDevice(
   const reply = parseProvisioningReply(response);
   logReplyShape("enrol", response, reply);
   return reply;
+}
+
+/**
+ * Asks the router to remove this device from its whitelist (`op_type=remove`),
+ * freeing its slot in the household device cap. Best called after SIP
+ * registration has been torn down (matching JUICE `ConfigMngr`).
+ */
+export async function dewhitelistDevice(
+  backend: Backend,
+  address: string,
+  identity: ProvisioningIdentity,
+): Promise<{ ok: boolean; status: number }> {
+  const response = await backend.request({
+    address,
+    method: "GET",
+    path: buildProvisioningPath(identity, "remove"),
+  });
+  log.info(
+    "onboarding",
+    `dewhitelist reply: HTTP ${response.status}; body ${response.body.length} chars`,
+  );
+  return { ok: response.status === 200, status: response.status };
 }
 
 /** Names and sizes only: enough to tell how a router's replies differ, nothing secret. */

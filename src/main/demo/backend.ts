@@ -185,6 +185,10 @@ export function createDemoBackend(knownDeviceId?: string): Backend & { engine: D
         return reply(200, DEMO_XML);
       }
       const device = query.get("mac_address") ?? "";
+      if (query.get("op_type") === "remove") {
+        authorised.delete(device);
+        return reply(200, `<wap-provisioningdoc version="1.1"><characteristic type="MSG"><parm name="message" value="Device removed"/></characteristic></wap-provisioningdoc>`);
+      }
       if (authorised.has(device)) return reply(200, DEMO_XML);
       // Like JUICE: an unknown device's plain request gets a document with no account.
       if (query.get("op_type") !== "add") return reply(200, DEMO_UNAUTHORISED);
@@ -193,6 +197,13 @@ export function createDemoBackend(knownDeviceId?: string): Backend & { engine: D
       return reply(200, "", { "set-cookie": [`${session}; Path=/`], "x-amn": "+91********42" });
     },
     localAddressFor: async () => "192.168.29.40",
+    fetchOntStatus: async () => ({
+      model: "JIDU6911",
+      firmware: "R3.2.6",
+      juiceVersion: "1.5.5",
+      imsRegistered: true,
+      ipv6Available: true,
+    }),
     engine: new DemoEngine(),
     ensureMicrophone: async () => true,
   };

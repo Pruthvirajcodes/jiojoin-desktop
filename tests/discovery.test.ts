@@ -84,6 +84,44 @@ describe("router discovery", () => {
     });
   });
 
+  it("falls back to mDNS and stock addresses only when DNS and gateway fail", async () => {
+    const probed: string[] = [];
+    const fromMdns = await discoverRouter(
+      deps({
+        mdns: async () => ["192.168.31.1"],
+        fallbacks: ["192.168.29.1"],
+        probe: async (address) => {
+          probed.push(address);
+          return address === "192.168.31.1"
+            ? { ok: true, server: "JIDU6911/JUICEJFV-1.5.5" }
+            : { ok: false, reason: "timeout" };
+        },
+      }),
+    );
+    expect(probed).toEqual(["192.168.31.1"]);
+    expect(fromMdns).toMatchObject({ status: "found", router: { address: "192.168.31.1", source: "mdns" } });
+
+    const probedFallback: string[] = [];
+    const fromFallback = await discoverRouter(
+      deps({
+        gateway4: async () => "192.168.1.1",
+        mdns: async () => [],
+        fallbacks: ["192.168.29.1", "192.168.31.1"],
+        probe: async (address) => {
+          probedFallback.push(address);
+          return address === "192.168.29.1"
+            ? { ok: true, server: "JCOW404/JUICEJFV-1.5.0" }
+            : { ok: false, reason: "refused" };
+        },
+      }),
+    );
+    expect(probedFallback).toEqual(["192.168.1.1", "192.168.29.1"]);
+    expect(fromFallback).toMatchObject({
+      status: "found",
+      router: { address: "192.168.29.1", source: "fallback" },
+    });
+  });
+
   it("recognises private IPv4 ranges", () => {
     for (const address of ["10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.31.1", "169.254.1.1", "100.64.0.1"]) {
       expect(isPrivateIPv4(address), address).toBe(true);

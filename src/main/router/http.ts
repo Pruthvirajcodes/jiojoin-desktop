@@ -1,7 +1,7 @@
 import type { IncomingHttpHeaders } from "node:http";
 import tls from "node:tls";
 import { isPrivateIPv4 } from "./net";
-import { PROVISIONING_PORT, ROUTER_HOSTNAME } from "./provisioning";
+import { MANAGEMENT_PORT, PROVISIONING_PORT, ROUTER_HOSTNAME } from "./provisioning";
 
 export interface RouterResponse {
   status: number;
@@ -48,16 +48,32 @@ export function routerRequest(options: RouterRequestOptions): Promise<RouterResp
   return requestOverTls(options, PROVISIONING_PORT);
 }
 
+/**
+ * One HTTPS request to the router's local management service (port 7443),
+ * using the same private-IPv4 and jiofiber.local.html certificate checks.
+ */
+export function routerMgmtRequest(options: RouterRequestOptions): Promise<RouterResponse> {
+  if (!isPrivateIPv4(options.address)) {
+    return Promise.reject(new RouterHttpError("not-private", "router address is not on the local network"));
+  }
+  return requestOverTls(options, MANAGEMENT_PORT, MANAGEMENT_PORT);
+}
+
 export interface RouterRequestOptions {
   address: string;
   method: "GET" | "HEAD";
   path: string;
   cookie?: string;
+  headers?: Record<string, string>;
   timeoutMs?: number;
 }
 
 /** The transport behind routerRequest. Exported only so tests can aim it at a local server. */
-export function requestOverTls(options: RouterRequestOptions, port: number): Promise<RouterResponse> {
+export function requestOverTls(
+  options: RouterRequestOptions,
+  port: number,
+  hostPort = PROVISIONING_PORT,
+): Promise<RouterResponse> {
   const { address, method, path, cookie, timeoutMs = 15_000 } = options;
 
   return new Promise((resolve, reject) => {
@@ -101,10 +117,11 @@ export function requestOverTls(options: RouterRequestOptions, port: number): Pro
 
       const lines = [
         `${method} ${path} HTTP/1.1`,
-        `Host: ${ROUTER_HOSTNAME}:${PROVISIONING_PORT}`,
+        `Host: ${ROUTER_HOSTNAME}:${hostPort}`,
         "Connection: close",
         "Accept: */*",
         ...(cookie ? [`Cookie: ${cookie}`] : []),
+        ...Object.entries(options.headers ?? {}).map(([k, v]) => `${k}: ${v}`),
       ];
       socket.write(`${lines.join("\r\n")}\r\n\r\n`);
 
@@ -114,15 +131,16 @@ export function requestOverTls(options: RouterRequestOptions, port: number): Pro
       let buffer = Buffer.alloc(0);
       const settle = (closed: boolean) => {
         const parsed = parseRawReply(buffer, method, closed);
-        if (parsed === "incomplete") {
+        if (parsed === "incomplete" || parsed === "awaiting-eof") {
           if (closed) fail(new RouterHttpError("bad-reply", "the router's reply was cut short"));
-          return;
+          return parsed;
         }
         if (parsed === "invalid") {
           fail(new RouterHttpError("bad-reply", "the router's reply was not HTTP"));
-          return;
+          return parsed;
         }
         finish({ response: parsed });
+        return "done" as const;
       };
       socket.on("data", (chunk: Buffer) => {
         buffer = Buffer.concat([buffer, chunk]);
@@ -130,10 +148,14 @@ export function requestOverTls(options: RouterRequestOptions, port: number): Pro
           fail(new RouterHttpError("bad-reply", "the router's reply was too large"));
           return;
         }
-        settle(false);
-        // A reply with no length ends when the gateway goes quiet.
+        const state = settle(false);
+        // Only apply the short quiet timeout once headers are complete and
+        // there is no Content-Length; replies with a known length or slow
+        // headers wait for the main request timeout instead of being cut short.
         clearTimeout(idle);
-        if (!settled) idle = setTimeout(() => settle(true), 1500);
+        if (!settled && state === "awaiting-eof") {
+          idle = setTimeout(() => settle(true), 1500);
+        }
       });
       socket.once("end", () => settle(true));
     });
@@ -149,7 +171,7 @@ export function parseRawReply(
   raw: Buffer,
   method: "GET" | "HEAD",
   closed: boolean,
-): RouterResponse | "incomplete" | "invalid" {
+): RouterResponse | "incomplete" | "awaiting-eof" | "invalid" {
   const text = raw.toString("latin1");
   const end = /\n[\r \t]*\n/.exec(text);
   if (!end) return closed && text.length > 0 ? "invalid" : "incomplete";
@@ -182,5 +204,5 @@ export function parseRawReply(
     if (raw.length - bodyStart < declared) return "incomplete";
     return response(raw.subarray(bodyStart, bodyStart + declared));
   }
-  return closed ? response(raw.subarray(bodyStart)) : "incomplete";
+  return closed ? response(raw.subarray(bodyStart)) : "awaiting-eof";
 }
