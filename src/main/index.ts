@@ -23,7 +23,7 @@ import {
   type Settings,
 } from "@shared/types";
 import { setLaunchAtLogin } from "./autostart";
-import type { Backend } from "./backend";
+import { type Backend, dewhitelistDevice } from "./backend";
 import { CallsController } from "./calls/controller";
 import { buildDiagnostics } from "./diagnostics";
 import { EngineProcess } from "./engine/process";
@@ -32,8 +32,9 @@ import { SIGNED_OUT } from "./line/machine";
 import { log } from "./logger";
 import { INITIAL_ONBOARDING, OnboardingController } from "./onboarding";
 import { dataPath, engineBinaryPath } from "./paths";
-import { localAddressFor, systemDiscoveryDeps } from "./router/discovery";
+import { discoverRouter, localAddressFor, systemDiscoveryDeps } from "./router/discovery";
 import { routerRequest } from "./router/http";
+import { fetchOntStatus } from "./router/status";
 import { readJson, writeJson } from "./store/files";
 import { HistoryStore } from "./store/history";
 import { StateStore } from "./store/state";
@@ -132,6 +133,7 @@ async function main(): Promise<void> {
         discovery: systemDiscoveryDeps,
         request: routerRequest,
         localAddressFor,
+        fetchOntStatus,
         engine: new EngineProcess(engineBinaryPath()),
         ensureMicrophone: async () => {
           if (process.platform !== "darwin") return true;
@@ -301,14 +303,39 @@ async function main(): Promise<void> {
       if (clean.theme) nativeTheme.themeSource = clean.theme;
       if (clean.routerOverride !== undefined && store.get().account) line.dispatch({ type: "connect" });
     },
-    signOut: async () => {
+    signOut: async (options) => {
+      const releaseSlot = options?.releaseSlot === true;
+      const storedIdentity = vault.get();
+      const routerAddress = store.get().router?.address ?? "";
       await calls.hangup();
       line.dispatch({ type: "sign-out" });
+      await backend.engine.stop();
+
+      let warning = "";
+      if (releaseSlot && storedIdentity) {
+        let target = routerAddress;
+        if (!target) {
+          const discovery = await discoverRouter(backend.discovery, store.get().settings.routerOverride);
+          if (discovery.status === "found") target = discovery.router.address;
+        }
+        if (target) {
+          try {
+            const res = await dewhitelistDevice(backend, target, storedIdentity);
+            if (!res.ok) warning = `Signed out locally, but the router returned HTTP ${res.status} when freeing the slot.`;
+          } catch {
+            warning = "Signed out locally, but couldn't reach the router to free this device's slot.";
+          }
+        } else {
+          warning = "Signed out locally, but couldn't reach the router to free this device's slot.";
+        }
+      }
+
       await vault.forgetLine();
       history.clear();
       onboarding.reset();
       store.update({ account: null, router: null });
-      log.info("app", "signed out; line details wiped, device id kept");
+      log.info("app", `signed out; line details wiped, device id kept${releaseSlot ? " (requested router slot release)" : ""}`);
+      return warning ? { ok: true, error: warning } : { ok: true };
     },
     exportDiagnostics: async () => {
       const window = windows.mainWindow;

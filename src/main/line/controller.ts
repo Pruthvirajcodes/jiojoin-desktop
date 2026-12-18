@@ -159,6 +159,14 @@ export class LineController {
       }
       const router = discovery.router;
       store.update({ router });
+      // Enrich router health in the background (non-blocking, HTTPS 7443).
+      void backend.fetchOntStatus?.(router.address).then((ont) => {
+        if (!ont || stale()) return;
+        const current = store.get().router;
+        if (current?.address === router.address) {
+          store.update({ router: { ...current, ont } });
+        }
+      }).catch(() => {});
 
       // Refresh before every registration: the password is never stored, and
       // this is how the app learns the router has dropped this device. The

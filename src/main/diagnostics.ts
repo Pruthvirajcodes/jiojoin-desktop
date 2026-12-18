@@ -37,6 +37,13 @@ export function buildDiagnostics(state: AppState, history: HistoryEntry[], logge
     "== Router ==",
     `Address: ${state.router?.address ?? "-"} (${state.router?.source ?? "-"})`,
     `Voice gateway: ${state.router?.server || "-"}`,
+    ...(state.router?.ont
+      ? [
+          `ONT firmware: ${state.router.ont.firmware || "-"} (JUICE ${state.router.ont.juiceVersion || "-"})`,
+          `Router IMS registered: ${state.router.ont.imsRegistered === null ? "unknown" : state.router.ont.imsRegistered ? "yes" : "no"}`,
+          `Router WAN IPv6: ${state.router.ont.ipv6Available === null ? "unknown" : state.router.ont.ipv6Available ? "yes" : "no"}`,
+        ]
+      : []),
     `Manual override: ${state.settings.routerOverride ? "yes" : "no"}`,
     "",
     "== Settings ==",

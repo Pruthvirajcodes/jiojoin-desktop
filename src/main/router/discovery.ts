@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import dgram from "node:dgram";
 import dns from "node:dns/promises";
 import { isIPv4 } from "node:net";
@@ -15,6 +15,10 @@ export interface DiscoveryDeps {
   resolve4(hostname: string): Promise<string[]>;
   /** The default IPv4 gateway, or null when there is none. */
   gateway4(): Promise<string | null>;
+  /** Optional mDNS/Bonjour lookup for Jio router services (`_iduap._tcp`, `_wifiMeshAP._tcp`). */
+  mdns?(): Promise<string[]>;
+  /** Optional last-resort stock Jio router addresses to probe if DNS/gateway/mDNS all fail. */
+  fallbacks?: readonly string[];
   /** Checks that the voice gateway answers on the provisioning port. */
   probe(address: string): Promise<ProbeResult>;
 }
@@ -53,7 +57,7 @@ export async function discoverRouter(deps: DiscoveryDeps, override = ""): Promis
     for (const address of await deps.resolve4(ROUTER_HOSTNAME)) add(address, "dns");
     const gateway = await deps.gateway4();
     if (gateway) add(gateway, "gateway");
-    if (candidates.length === 0) {
+    if (candidates.length === 0 && !deps.mdns && !deps.fallbacks?.length) {
       return {
         status: "not-found",
         reason:
@@ -64,12 +68,60 @@ export async function discoverRouter(deps: DiscoveryDeps, override = ""): Promis
   }
 
   let lastReason = "";
-  for (const candidate of candidates) {
-    const result = await deps.probe(candidate.address);
-    if (result.ok) {
-      return { status: "found", router: { ...candidate, server: result.server } };
+  const tryCandidates = async (list: Candidate[]): Promise<DiscoveryState | null> => {
+    for (const candidate of list) {
+      const result = await deps.probe(candidate.address);
+      if (result.ok) {
+        return { status: "found", router: { ...candidate, server: result.server } };
+      }
+      lastReason = result.reason;
     }
-    lastReason = result.reason;
+    return null;
+  };
+
+  const primary = await tryCandidates(candidates);
+  if (primary) return primary;
+
+  // Only invoke mDNS and stock-IP fallbacks when automatic DNS + gateway failed,
+  // so healthy networks stay fast and manual overrides stay strictly scoped.
+  if (manual === "") {
+    const extra: Candidate[] = [];
+    const addExtra = (address: string, source: RouterSource) => {
+      if (
+        isPrivateIPv4(address) &&
+        !candidates.some((c) => c.address === address) &&
+        !extra.some((c) => c.address === address)
+      ) {
+        const candidate = { address, source };
+        candidates.push(candidate);
+        extra.push(candidate);
+      }
+    };
+    if (deps.mdns) {
+      for (const address of await deps.mdns()) addExtra(address, "mdns");
+    }
+    const fromMdns = await tryCandidates(extra);
+    if (fromMdns) return fromMdns;
+
+    const fallbacks: Candidate[] = [];
+    for (const address of deps.fallbacks ?? []) {
+      if (isPrivateIPv4(address) && !candidates.some((c) => c.address === address)) {
+        const candidate: Candidate = { address, source: "fallback" };
+        candidates.push(candidate);
+        fallbacks.push(candidate);
+      }
+    }
+    const fromFallback = await tryCandidates(fallbacks);
+    if (fromFallback) return fromFallback;
+  }
+
+  if (candidates.length === 0) {
+    return {
+      status: "not-found",
+      reason:
+        "Couldn't find the router: its name didn't resolve and this computer has no default gateway. Check that you're connected to the Jio router's network.",
+      tried: [],
+    };
   }
   return {
     status: "not-found",
@@ -128,7 +180,7 @@ function windowsGateway(): Promise<string | null> {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop",
+        "(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix 0.0.0.0/0 | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1).NextHop",
       ],
       { windowsHide: true, timeout: 8000 },
       (error, stdout) => {
@@ -137,6 +189,68 @@ function windowsGateway(): Promise<string | null> {
       },
     );
   });
+}
+
+/**
+ * Official JioJoin discovers JioFiber/AirFiber units and Jio mesh APs via
+ * Bonjour/mDNS (`_iduap._tcp` and `_wifiMeshAP._tcp`). On macOS `dns-sd` is
+ * built into the OS, so we can resolve those services when custom DNS hides
+ * `jiofiber.local.html`.
+ */
+const JIO_MDNS_SERVICES = ["_iduap._tcp", "_wifiMeshAP._tcp"] as const;
+const STOCK_JIO_FALLBACKS = ["192.168.29.1", "192.168.31.1"] as const;
+
+function runBriefCommand(cmd: string, args: string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve) => {
+    let out = "";
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "ignore"] });
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+      out += chunk;
+    });
+    child.once("error", () => {
+      clearTimeout(timer);
+      resolve(out);
+    });
+    child.once("close", () => {
+      clearTimeout(timer);
+      resolve(out);
+    });
+  });
+}
+
+async function macMdnsCandidates(): Promise<string[]> {
+  if (process.platform !== "darwin") return [];
+  const hosts = new Set<string>();
+  await Promise.all(
+    JIO_MDNS_SERVICES.map(async (service) => {
+      const browse = await runBriefCommand("dns-sd", ["-B", service, "local."], 1200);
+      const instances = new Set<string>();
+      for (const line of browse.split(/\r?\n/)) {
+        const match = /\bAdd\s+\d+\s+\d+\s+\S+\s+\S+\s+(.+)$/.exec(line);
+        if (match?.[1]) instances.add(match[1].trim());
+      }
+      for (const instance of instances) {
+        const lookup = await runBriefCommand("dns-sd", ["-L", instance, service, "local."], 1000);
+        const target = /can be reached at\s+([^\s:]+)/i.exec(lookup)?.[1];
+        if (target) hosts.add(target.replace(/\.$/, ""));
+      }
+    }),
+  );
+  const addresses: string[] = [];
+  for (const host of hosts) {
+    try {
+      const records = await dns.lookup(host, { family: 4, all: true });
+      for (const record of records) {
+        if (isPrivateIPv4(record.address) && !addresses.includes(record.address)) {
+          addresses.push(record.address);
+        }
+      }
+    } catch {
+      // Ignore unresolvable mDNS targets.
+    }
+  }
+  return addresses;
 }
 
 /** Logs how long a discovery step took; slow steps are the usual cause of a slow start. */
@@ -172,6 +286,8 @@ export const systemDiscoveryDeps: DiscoveryDeps = {
         return null;
       }
     }),
+  mdns: () => timed("bonjour lookup", macMdnsCandidates),
+  fallbacks: STOCK_JIO_FALLBACKS,
   probe: (address) => timed("router probe", () => probeRouter(address)),
 };
 

@@ -27,6 +27,12 @@ interface Deps {
   store: StateStore;
   vault: Vault;
   onAuthorised(): void;
+  /**
+   * Brief settle wait after OTP verification before SIP REGISTER. JUICE's own
+   * `ConfigCurlOtpHandler::onSuccess` sleeps 1 s because WITS-based routers
+   * finish writing the whitelist database asynchronously after returning XML.
+   */
+  postOtpSettleMs?: number;
 }
 
 /**
@@ -49,8 +55,11 @@ export class OnboardingController {
     );
     this.patch({ discovery });
     if (discovery.status === "found") {
-      this.deps.store.update({ router: discovery.router });
-      log.info("onboarding", `router found at ${discovery.router.address} via ${discovery.router.source} (${discovery.router.server})`);
+      const ont = (await this.deps.backend.fetchOntStatus?.(discovery.router.address).catch(() => null)) ?? undefined;
+      const router = ont ? { ...discovery.router, ont } : discovery.router;
+      this.patch({ discovery: { status: "found", router } });
+      this.deps.store.update({ router });
+      log.info("onboarding", `router found at ${router.address} via ${router.source} (${router.server})`);
     } else if (discovery.status === "not-found") {
       log.warn("onboarding", `router not found: ${discovery.reason}`);
     }
@@ -140,7 +149,7 @@ export class OnboardingController {
       const reply: ProvisioningReply = await submitOtp(this.deps.backend, session.address, session.cookie, digits);
       if (generation !== this.generation) return;
       if (reply.kind === "config") {
-        await this.complete(reply.line);
+        await this.complete(reply.line, true);
       } else if (reply.kind === "otp-required") {
         // The router started a fresh session; codes from the old one won't work.
         this.adoptChallenge({ ...reply, address: session.address });
@@ -187,9 +196,10 @@ export class OnboardingController {
     this.patch({ phase: "idle", otpSentTo: "", error: "" });
   }
 
-  private async complete(line: ProvisionedLine): Promise<void> {
+  private async complete(line: ProvisionedLine, freshlyWhitelisted = false): Promise<void> {
     const identity = this.currentIdentity();
     if (!identity) return;
+    const generation = this.generation;
     const number = formatNumber(numberFromIdentity(line.publicIdentity));
     log.addSecret(numberFromIdentity(line.publicIdentity));
     log.addSecret(line.password);
@@ -204,6 +214,11 @@ export class OnboardingController {
       ...(saved ? {} : { storage: "unsaved" as const }),
     });
     log.info("onboarding", "device authorised");
+    const settleMs = freshlyWhitelisted ? (this.deps.postOtpSettleMs ?? 1000) : 0;
+    if (settleMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, settleMs));
+      if (generation !== this.generation) return;
+    }
     this.deps.onAuthorised();
   }
 

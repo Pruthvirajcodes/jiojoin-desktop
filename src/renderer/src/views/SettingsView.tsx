@@ -104,6 +104,7 @@ export function SettingsView({ state }: { state: AppState }) {
   const [routerDraft, setRouterDraft] = useState(settings.routerOverride);
   const [exported, setExported] = useState("");
   const [toneError, setToneError] = useState("");
+  const [releaseSlot, setReleaseSlot] = useState(false);
   const summary = summariseLine(line);
   const trayName = state.platform === "darwin" ? "menu bar" : "system tray";
 
@@ -158,9 +159,15 @@ export function SettingsView({ state }: { state: AppState }) {
               {router ? (
                 <>
                   {router.address}
-                  {routerDetail?.model && ` · ${routerDetail.model}`}
+                  {(router.ont?.model || routerDetail?.model) && ` · ${router.ont?.model || routerDetail?.model}`}
                   <br />
                   via {routerSourceLabel(router.source)}
+                  {router.ont?.imsRegistered === false && (
+                    <>
+                      <br />
+                      <span className="text-warning">Router voice service offline</span>
+                    </>
+                  )}
                 </>
               ) : (
                 "Not found yet"
@@ -299,14 +306,27 @@ export function SettingsView({ state }: { state: AppState }) {
                 <AlertDialogHeader>
                   <AlertDialogTitle>Sign out of this line?</AlertDialogTitle>
                   <AlertDialogDescription>
-                    This removes your line's details and call history from this computer. It keeps this
-                    computer's device ID, so if you sign in again the router can recognise it without using up
-                    another device slot.
+                    This removes your line's details and call history from this computer. By default it keeps this
+                    computer's device ID on the router so signing back in needs no code.
                   </AlertDialogDescription>
                 </AlertDialogHeader>
+                <label className="flex items-start gap-2.5 py-1 text-sm">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 size-4 accent-current"
+                    checked={releaseSlot}
+                    onChange={(event) => setReleaseSlot(event.target.checked)}
+                  />
+                  <span className="text-muted-foreground text-[13px] leading-snug">
+                    Also remove this computer from the router's device list (frees one of the line's device slots)
+                  </span>
+                </label>
                 <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction variant="destructive" onClick={() => void window.jiojoin.signOut()}>
+                  <AlertDialogCancel onClick={() => setReleaseSlot(false)}>Cancel</AlertDialogCancel>
+                  <AlertDialogAction
+                    variant="destructive"
+                    onClick={() => void window.jiojoin.signOut({ releaseSlot })}
+                  >
                     Sign out
                   </AlertDialogAction>
                 </AlertDialogFooter>

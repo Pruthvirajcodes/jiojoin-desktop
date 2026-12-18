@@ -1,6 +1,17 @@
 export type Platform = "darwin" | "win32" | "linux";
 
-export type RouterSource = "dns" | "gateway" | "manual";
+export type RouterSource = "dns" | "gateway" | "mdns" | "fallback" | "manual";
+
+/** Non-PII health snapshot from the router's local management endpoint (HTTPS 7443). */
+export interface RouterOntStatus {
+  model: string;
+  firmware: string;
+  juiceVersion: string;
+  /** Whether the router itself reports being registered with Jio IMS, or null if unknown. */
+  imsRegistered: boolean | null;
+  /** Whether the router reports WAN IPv6 available, or null if unknown. */
+  ipv6Available: boolean | null;
+}
 
 export interface RouterInfo {
   /** IPv4 address the app talks to. */
@@ -8,6 +19,7 @@ export interface RouterInfo {
   source: RouterSource;
   /** `Server` header of the voice gateway, for example "JIDU6911/JUICEJFV-1.5.5". */
   server: string;
+  ont?: RouterOntStatus;
 }
 
 export type DiscoveryState =
@@ -208,7 +220,7 @@ export interface Api {
   playTestTone(): Promise<ActionResult>;
 
   updateSettings(patch: Partial<Settings>): Promise<void>;
-  signOut(): Promise<void>;
+  signOut(options?: { releaseSlot?: boolean }): Promise<ActionResult>;
   exportDiagnostics(): Promise<ActionResult & { path?: string }>;
   showMainWindow(view?: MainView): Promise<void>;
 }

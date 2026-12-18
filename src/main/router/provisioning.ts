@@ -8,6 +8,7 @@ import { XMLParser } from "fast-xml-parser";
 
 export const ROUTER_HOSTNAME = "jiofiber.local.html";
 export const PROVISIONING_PORT = 8443;
+export const MANAGEMENT_PORT = 7443;
 export const DEFAULT_SIP_PORT = 5068;
 
 export interface ProvisioningIdentity {
@@ -51,12 +52,18 @@ export function sanitizeDeviceName(name: string): string {
   return cleaned === "" ? "Desktop" : cleaned;
 }
 
+export type ProvisioningOpType = "add" | "remove";
+
 /**
- * `opType: "add"` asks the router to whitelist this device, which makes it
- * text a one-time code to the line's registered mobile when the device is
- * new. Without it the router only answers devices it already knows.
+ * - `opType: "add"` asks the router to whitelist this device, which makes it
+ *   text a one-time code to the line's registered mobile when the device is
+ *   new.
+ * - `opType: "remove"` asks the router to de-whitelist this device and free its
+ *   slot on the household device limit (verified in JUICE `ConfigMngr`).
+ * - Omitting `opType` only checks devices the router already knows and never
+ *   triggers an OTP text.
  */
-export function buildProvisioningPath(identity: ProvisioningIdentity, opType?: "add"): string {
+export function buildProvisioningPath(identity: ProvisioningIdentity, opType?: ProvisioningOpType): string {
   const name = sanitizeDeviceName(identity.deviceName);
   const query = new URLSearchParams({
     terminal_sw_version: "RCSAndrd",
@@ -111,6 +118,9 @@ interface RawReply {
 }
 
 export function parseProvisioningReply(reply: RawReply): ProvisioningReply {
+  // JUICE's ConfigCurlDefaultWhitelistHandler treats HTTP 407 as
+  // Dev_Not_Whitelisted (plain refresh for an unknown or evicted device).
+  if (reply.status === 407) return { kind: "not-authorised" };
   const body = reply.body.trim();
   if (reply.status === 200 && body.includes("<wap-provisioningdoc")) {
     const parsed = parseProvisioningXml(body);

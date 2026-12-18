@@ -85,5 +85,7 @@ export function describeRouter(router: RouterInfo): { model: string; service: st
 export function routerSourceLabel(source: RouterInfo["source"]): string {
   if (source === "dns") return "jiofiber.local.html";
   if (source === "gateway") return "Default gateway";
+  if (source === "mdns") return "Local network (Bonjour)";
+  if (source === "fallback") return "Default router address";
   return "Address from Settings";
 }
