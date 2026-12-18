@@ -40,6 +40,8 @@ export class CallsController {
   private engineCallId: number | null = null;
   /** Guards against duplicate Answer clicks while mic check / IPC is in flight. */
   private answeringCallId: string | null = null;
+  /** Guards against duplicate Dial clicks while mic check is in flight. */
+  private dialingPending = false;
   private endedByUser = false;
   private clearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -50,17 +52,33 @@ export class CallsController {
   }
 
   async dial(raw: string): Promise<ActionResult> {
-    if (this.active) return { ok: false, error: "You're already on a call." };
+    if (this.active || this.dialingPending) return { ok: false, error: "You're already on a call." };
     const homeDomain = this.deps.homeDomain();
     if (homeDomain === "") {
       return { ok: false, error: "Your line isn't connected yet. Try again in a moment." };
     }
     const target = toDialString(raw);
     if (!target.ok) return { ok: false, error: target.reason };
-    if (!(await this.deps.backend.ensureMicrophone())) return { ok: false, error: MICROPHONE_HELP };
 
+    this.dialingPending = true;
+    let allowed = false;
+    try {
+      allowed = await this.deps.backend.ensureMicrophone();
+    } finally {
+      this.dialingPending = false;
+    }
+    if (!allowed) return { ok: false, error: MICROPHONE_HELP };
+    // An incoming call may have started ringing (or the line may have dropped)
+    // while the OS microphone permission prompt was on screen.
+    if (this.active) return { ok: false, error: "You're already on a call." };
+    const activeDomain = this.deps.homeDomain();
+    if (activeDomain === "") {
+      return { ok: false, error: "Your line isn't connected yet. Try again in a moment." };
+    }
+
+    const callId = randomUUID();
     this.setCall({
-      id: randomUUID(),
+      id: callId,
       direction: "outgoing",
       number: canonicalNumber(target.dial),
       name: "",
@@ -73,17 +91,24 @@ export class CallsController {
       endReason: "",
       failed: false,
     });
+    this.engineCallId = null;
     this.endedByUser = false;
 
     try {
-      await this.deps.backend.engine.request("dial", {
-        uri: buildDialUri(target.dial, homeDomain),
+      const reply = await this.deps.backend.engine.request<{ callId?: number }>("dial", {
+        uri: buildDialUri(target.dial, activeDomain),
         number: target.dial,
       });
+      if (this.call?.id === callId && typeof reply.callId === "number") {
+        this.engineCallId = reply.callId;
+      }
       return { ok: true };
     } catch (error) {
       log.warn("call", `dial failed: ${error instanceof Error ? error.message : String(error)}`);
-      this.finish({ text: "The call couldn't be started", failed: true });
+      // Only fail the outgoing attempt if an incoming glare call didn't supersede it.
+      if (this.call?.id === callId) {
+        this.finish({ text: "The call couldn't be started", failed: true });
+      }
       return { ok: true };
     }
   }
@@ -124,27 +149,33 @@ export class CallsController {
 
   async hangup(): Promise<void> {
     if (!this.active) return;
+    const call = this.call;
+    const callId = this.engineCallId;
     this.endedByUser = true;
-    await this.deps.backend.engine.request("hangup").catch(() => {
+    const params = callId !== null ? { callId } : {};
+    await this.deps.backend.engine.request("hangup", params).catch(() => {
       // The engine no longer knows the call; close it out locally.
-      this.finish({ text: "Call ended", failed: false });
+      if (this.call?.id === call?.id) this.finish({ text: "Call ended", failed: false });
     });
   }
 
   async setMuted(muted: boolean): Promise<void> {
     if (!this.call || !this.active) return;
+    const id = this.call.id;
     await this.deps.backend.engine.request("mute", { on: muted }).catch(() => {});
-    if (this.call) this.setCall({ ...this.call, muted });
+    if (this.call?.id === id) this.setCall({ ...this.call, muted });
   }
 
   async setHold(held: boolean): Promise<void> {
     if (this.call?.state !== "active") return;
-    await this.deps.backend.engine.request("hold", { on: held }).catch(() => {});
+    const params = this.engineCallId !== null ? { callId: this.engineCallId, on: held } : { on: held };
+    await this.deps.backend.engine.request("hold", params).catch(() => {});
   }
 
   async sendDtmf(digits: string): Promise<void> {
     if (this.call?.state !== "active" || !/^[0-9*#]{1,32}$/.test(digits)) return;
-    await this.deps.backend.engine.request("dtmf", { digits }).catch(() => {});
+    const params = this.engineCallId !== null ? { callId: this.engineCallId, digits } : { digits };
+    await this.deps.backend.engine.request("dtmf", params).catch(() => {});
   }
 
   /** Clears the "call ended" summary early. */
@@ -153,6 +184,13 @@ export class CallsController {
   }
 
   handleEngineEvent(event: EngineEvent): void {
+    if (event.event === "audioError") {
+      log.warn("call", `engine audio error: ${event.error}`);
+      if (this.active) {
+        this.notice("Audio device error. Check your microphone and speaker in Settings.");
+      }
+      return;
+    }
     if (event.event === "busyReject") {
       this.deps.history.add({
         kind: "missed",
@@ -165,10 +203,21 @@ export class CallsController {
       return;
     }
     if (event.event !== "call") return;
-    if (event.state !== "ended") this.engineCallId = event.callId;
 
-    if (!this.call || this.call.state === "ended") {
+    // Glare: an incoming call arrived from the engine before our pending dial
+    // RPC got a callId. Adopt the real incoming call so dial's rejection won't
+    // wipe out the ringing UI.
+    const incomingGlare =
+      this.call !== null &&
+      this.call.direction === "outgoing" &&
+      this.call.state === "dialing" &&
+      this.engineCallId === null &&
+      event.direction === "in" &&
+      event.state !== "ended";
+
+    if (!this.call || this.call.state === "ended" || incomingGlare) {
       if (event.direction !== "in" || event.state === "ended") return;
+      this.engineCallId = event.callId;
       this.endedByUser = false;
       log.info("call", `incoming call ringing (engine id ${event.callId})`);
       this.setCall({
@@ -188,6 +237,9 @@ export class CallsController {
       if (this.call) this.deps.onIncoming(this.call);
       return;
     }
+
+    if (this.engineCallId !== null && event.callId !== this.engineCallId) return;
+    if (event.state !== "ended") this.engineCallId = event.callId;
 
     if (event.state === "ended") {
       this.finishFromEngine(event);

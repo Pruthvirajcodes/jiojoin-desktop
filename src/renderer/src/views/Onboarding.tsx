@@ -65,16 +65,18 @@ function RouterStep({ state, onContinue }: { state: AppState; onContinue(): void
     await window.jiojoin.discover();
   };
 
+  const noticeBanner = state.onboarding.notice ? (
+    <div className="bg-warning-surface border-warning-border text-warning mb-4 flex gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm">
+      <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+      <p role="alert">{state.onboarding.notice}</p>
+    </div>
+  ) : null;
+
   if (discovery.status === "found") {
     const { model, service } = describeRouter(discovery.router);
     return (
       <Frame step={1} title="Jio router found">
-        {state.onboarding.notice && (
-          <div className="bg-warning-surface border-warning-border text-warning mb-4 flex gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm">
-            <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-            <p role="alert">{state.onboarding.notice}</p>
-          </div>
-        )}
+        {noticeBanner}
         <p className="text-muted-foreground mb-5 text-sm leading-relaxed">
           JioJoin places calls through your router's calling service, so it works on your home network.
         </p>
@@ -98,6 +100,7 @@ function RouterStep({ state, onContinue }: { state: AppState; onContinue(): void
   if (discovery.status === "not-found") {
     return (
       <Frame step={1} title="Can't find your Jio router">
+        {noticeBanner}
         <div className="bg-warning-surface border-warning-border text-warning mb-4 flex gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm">
           <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
           <p role="alert">{discovery.reason}</p>
@@ -128,6 +131,7 @@ function RouterStep({ state, onContinue }: { state: AppState; onContinue(): void
 
   return (
     <Frame step={1} title="Looking for your Jio router">
+      {noticeBanner}
       <p className="text-muted-foreground flex items-center gap-2.5 text-sm" role="status">
         <Spinner />
         Checking your network…
@@ -198,6 +202,14 @@ export function Onboarding({ state, onDone }: { state: AppState; onDone(): void 
         <p className="text-muted-foreground mb-5 text-sm leading-relaxed">
           This computer can now make and receive calls on your Jio line.
         </p>
+        {state.storage === "unsaved" && (
+          <div className="bg-warning-surface border-warning-border text-warning mb-5 flex gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm">
+            <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+            <p role="alert">
+              This sign-in couldn't be saved to your keychain or disk. You'll need to set up again after quitting.
+            </p>
+          </div>
+        )}
         <dl className="bg-card divide-border mb-6 divide-y rounded-xl border">
           <Fact label="Your number">{state.account.number}</Fact>
           <Fact label="This device">{state.account.deviceName}</Fact>

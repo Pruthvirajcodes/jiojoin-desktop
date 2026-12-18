@@ -10,6 +10,8 @@ const SIP_USER = /\b(sips?|tel):([^@\s;>"']+)@/gi;
 const TEL = /\btel:[+\d][\d\-.()]*/gi;
 // Global IPv6 addresses identify the subscriber's connection.
 const IPV6 = /\b(?:[0-9a-f]{1,4}:){2,7}(?::?[0-9a-f]{1,4}){1,6}\b/gi;
+// Regional Jio IMS/CCS domains reveal the subscriber's telecom circle.
+const JIO_CIRCLE_DOMAIN = /\b[a-z0-9-]+\.wln\.(?:ims|ccs)\.jio\.com\b/gi;
 const DIGIT_RUN = /\+?\d(?:[ -]?\d){5,}/g;
 const DATE = /^\d{4}-\d{2}-\d{2}/;
 
@@ -43,6 +45,7 @@ export function redactPatterns(text: string): string {
     .replace(MAC, "‹device-id›")
     .replace(SIP_USER, "$1:‹user›@")
     .replace(TEL, "tel:‹number›")
+    .replace(JIO_CIRCLE_DOMAIN, "‹ims-domain›")
     .replace(IPV6, (match) => (match.includes("::") || match.split(":").length > 3 ? "‹ipv6›" : match))
     .replace(DIGIT_RUN, (match) => (DATE.test(match) ? match : "‹number›"));
 }

@@ -11,6 +11,9 @@ describe("redaction", () => {
     expect(redactPatterns("call from 09876543210 ended")).toBe("call from ‹number› ended");
     expect(redactPatterns("PSAPId=+915550 ok")).toBe("PSAPId=‹number› ok");
     expect(redactPatterns("peer 2405:201:abcd:1234::1 port 5068")).toBe("peer ‹ipv6› port 5068");
+    expect(redactPatterns("registrar sip:mh.wln.ims.jio.com and ue.wln.ccs.jio.com")).toBe(
+      "registrar sip:‹ims-domain› and ‹ims-domain›",
+    );
   });
 
   it("keeps what diagnostics need", () => {

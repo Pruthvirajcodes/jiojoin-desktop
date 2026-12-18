@@ -30,6 +30,8 @@ export class EngineProcess implements Engine {
   private child: ChildProcess | null = null;
   private protocol: EngineProtocol | null = null;
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
+  private startGeneration = 0;
   onEvent: (event: EngineEvent) => void = () => {};
   onCrash: () => void = () => {};
   onStop: () => void = () => {};
@@ -41,7 +43,11 @@ export class EngineProcess implements Engine {
   }
 
   async start(): Promise<EngineHello> {
+    const gen = ++this.startGeneration;
     await this.stop();
+    if (gen !== this.startGeneration) {
+      throw new EngineError("the calling engine start was superseded");
+    }
     this.stopping = false;
 
     // Credentials go over stdin only: argv and the environment are visible
@@ -102,14 +108,20 @@ export class EngineProcess implements Engine {
 
     try {
       await ready;
+      if (this.child !== child || gen !== this.startGeneration) {
+        throw new EngineError("the calling engine start was superseded");
+      }
       const hello = await protocol.request<EngineHello>("hello");
+      if (this.child !== child || gen !== this.startGeneration) {
+        throw new EngineError("the calling engine start was superseded");
+      }
       if (hello.protocol !== ENGINE_PROTOCOL) {
         throw new EngineError("the calling engine is a different version from the app");
       }
       log.info("engine", `ready: ${hello.engine}, PJSIP ${hello.pjsip}, codecs ${hello.codecs.join(" ")}`);
       return hello;
     } catch (error) {
-      await this.stop();
+      if (this.child === child) await this.stop();
       throw error;
     } finally {
       clearTimeout(readyTimer);
@@ -128,21 +140,33 @@ export class EngineProcess implements Engine {
   async stop(): Promise<void> {
     const child = this.child;
     const protocol = this.protocol;
-    if (!child) return;
+    if (!child) {
+      if (this.stopPromise) await this.stopPromise;
+      return;
+    }
+    this.startGeneration++;
     this.stopping = true;
     this.child = null;
     this.protocol = null;
     this.onStop();
 
-    const exited = new Promise<void>((resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null) resolve();
-      else child.once("exit", () => resolve());
-    });
-    // "quit" lets the engine remove its registration before it goes.
-    protocol?.request("quit", {}, 1500).catch(() => {});
-    const timer = setTimeout(() => child.kill(), 4000);
-    await exited;
-    clearTimeout(timer);
-    protocol?.close();
+    const finish = (async () => {
+      const exited = new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once("exit", () => resolve());
+      });
+      // "quit" lets the engine remove its registration before it goes.
+      protocol?.request("quit", {}, 1500).catch(() => {});
+      const timer = setTimeout(() => child.kill(), 4000);
+      await exited;
+      clearTimeout(timer);
+      protocol?.close();
+    })();
+    this.stopPromise = finish;
+    try {
+      await finish;
+    } finally {
+      if (this.stopPromise === finish) this.stopPromise = null;
+    }
   }
 }
