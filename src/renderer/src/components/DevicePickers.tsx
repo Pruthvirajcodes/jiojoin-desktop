@@ -1,15 +1,20 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { AudioDevices } from "@shared/types";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 const SYSTEM_DEFAULT = "__default__";
 
-/** Loads the engine's device list; `reload` picks up devices plugged in since. */
+/** Loads the engine's device list and refreshes automatically on macOS CoreAudio hot-plug events. */
 export function useAudioDevices() {
   const [audio, setAudio] = useState<AudioDevices | null>(null);
-  const reload = () => void window.jiojoin.listAudioDevices().then(setAudio);
-  useEffect(reload, []);
+  const reload = useCallback(() => {
+    void window.jiojoin.listAudioDevices().then(setAudio);
+  }, []);
+  useEffect(() => {
+    reload();
+    return window.jiojoin.on("devicesChanged", reload);
+  }, [reload]);
 
   const choose = (kind: "input" | "output", value: string) => {
     const name = value === SYSTEM_DEFAULT ? "" : value;
@@ -56,6 +61,7 @@ export function DeviceSelect({
           {options.map((device) => (
             <SelectItem key={device.name} value={device.name}>
               {device.name}
+              {device.transport === "bluetooth" ? " · Bluetooth" : device.transport === "usb" ? " · USB" : ""}
             </SelectItem>
           ))}
           {missing && <SelectItem value={selected}>{selected} (not connected)</SelectItem>}

@@ -241,4 +241,78 @@ describe("CallsController incoming pickup", () => {
       { cmd: "hangup", params: { callId: 12 } },
     ]);
   });
+
+  it("tracks a waiting secondary call, answers with hold-and-swap, and promotes on primary end", async () => {
+    const f = makeFixture();
+    f.emit({
+      event: "call",
+      callId: 1,
+      direction: "in",
+      state: "active",
+      number: "+919800000001",
+      name: "Caller 1",
+      code: 200,
+      reason: "OK",
+      held: false,
+      remoteHeld: false,
+      muted: false,
+    });
+    f.emit({
+      event: "call",
+      callId: 2,
+      direction: "in",
+      state: "incoming",
+      number: "+919800000002",
+      name: "Caller 2",
+      code: 0,
+      reason: "",
+      held: false,
+      remoteHeld: false,
+      muted: false,
+      secondary: true,
+      waiting: true,
+    });
+    expect(f.store.get().secondaryCall).toMatchObject({ state: "incoming", name: "Caller 2" });
+
+    const ans = await f.controller.answerSecondary();
+    expect(ans).toEqual({ ok: true });
+    expect(f.requests).toEqual([{ cmd: "answer", params: { callId: 2 } }]);
+    expect(f.store.get().call).toMatchObject({ name: "Caller 2", state: "connecting" });
+    expect(f.store.get().secondaryCall).toMatchObject({ name: "Caller 1", held: true });
+
+    await f.controller.swapCalls();
+    expect(f.requests.at(-1)).toEqual({ cmd: "swap", params: undefined });
+    expect(f.store.get().call).toMatchObject({ name: "Caller 1", held: false });
+    expect(f.store.get().secondaryCall).toMatchObject({ name: "Caller 2", held: true });
+
+    // Ending primary and having engine promote call 2 puts Caller 2 in primary slot
+    f.emit({
+      event: "call",
+      callId: 1,
+      direction: "in",
+      state: "ended",
+      number: "+919800000001",
+      name: "Caller 1",
+      code: 200,
+      reason: "OK",
+      held: false,
+      remoteHeld: false,
+      muted: false,
+    });
+    f.emit({
+      event: "call",
+      callId: 2,
+      direction: "in",
+      state: "active",
+      number: "+919800000002",
+      name: "Caller 2",
+      code: 200,
+      reason: "OK",
+      held: true,
+      remoteHeld: false,
+      muted: false,
+    });
+    expect(f.store.get().secondaryCall).toBeNull();
+    expect(f.store.get().call).toMatchObject({ name: "Caller 2", state: "active", held: true });
+  });
 });

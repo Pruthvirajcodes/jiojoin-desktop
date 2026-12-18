@@ -34,7 +34,13 @@ import { INITIAL_ONBOARDING, OnboardingController } from "./onboarding";
 import { dataPath, engineBinaryPath } from "./paths";
 import { discoverRouter, localAddressFor, systemDiscoveryDeps } from "./router/discovery";
 import { routerRequest } from "./router/http";
-import { fetchOntStatus } from "./router/status";
+import {
+  fetchOntStatus,
+  getRouterCallWaiting,
+  listRouterBlockedContacts,
+  mutateRouterBlockedContact,
+  setRouterCallWaiting,
+} from "./router/status";
 import { readJson, writeJson } from "./store/files";
 import { HistoryStore } from "./store/history";
 import { StateStore } from "./store/state";
@@ -116,6 +122,7 @@ async function main(): Promise<void> {
     line: SIGNED_OUT,
     router: null,
     call: null,
+    secondaryCall: null,
     missedCount: 0,
     settings,
     engine: { ready: false, version: "", codecs: [], error: "" },
@@ -199,6 +206,10 @@ async function main(): Promise<void> {
       windows.sendToMain("level", { mic: event.mic, speaker: event.speaker });
       return;
     }
+    if (event.event === "devicesChanged") {
+      windows.broadcast("devicesChanged", undefined);
+      return;
+    }
     line.handleEngineEvent(event);
     calls.handleEngineEvent(event);
   };
@@ -250,11 +261,50 @@ async function main(): Promise<void> {
 
     dial: (number) => calls.dial(String(number).slice(0, 64)),
     answer: () => calls.answer(),
+    answerSecondary: () => calls.answerSecondary(),
+    declineSecondary: () => calls.declineSecondary(),
+    swapCalls: () => calls.swapCalls(),
     hangup: () => calls.hangup(),
     setMuted: (muted) => calls.setMuted(muted === true),
     setHold: (held) => calls.setHold(held === true),
     sendDtmf: (digits) => calls.sendDtmf(String(digits)),
     dismissCall: async () => calls.dismiss(),
+
+    getCallWaiting: async () => {
+      if (demo) return { ok: true, enabled: true };
+      const addr = store.get().router?.address ?? "";
+      const id = vault.get()?.deviceId ?? "";
+      if (!addr || !id) return { ok: false, error: "Not connected to a router." };
+      return getRouterCallWaiting(addr, id);
+    },
+    setCallWaiting: async (enabled) => {
+      if (demo) return { ok: true, enabled: enabled === true };
+      const addr = store.get().router?.address ?? "";
+      const id = vault.get()?.deviceId ?? "";
+      if (!addr || !id) return { ok: false, error: "Not connected to a router." };
+      return setRouterCallWaiting(addr, id, enabled === true);
+    },
+    listBlockedContacts: async () => {
+      if (demo) return { ok: true, contacts: [] };
+      const addr = store.get().router?.address ?? "";
+      const id = vault.get()?.deviceId ?? "";
+      if (!addr || !id) return { ok: false, error: "Not connected to a router." };
+      return listRouterBlockedContacts(addr, id);
+    },
+    blockContact: async (number) => {
+      if (demo) return { ok: true };
+      const addr = store.get().router?.address ?? "";
+      const id = vault.get()?.deviceId ?? "";
+      if (!addr || !id) return { ok: false, error: "Not connected to a router." };
+      return mutateRouterBlockedContact(addr, id, "add", String(number).slice(0, 32));
+    },
+    unblockContact: async (number) => {
+      if (demo) return { ok: true };
+      const addr = store.get().router?.address ?? "";
+      const id = vault.get()?.deviceId ?? "";
+      if (!addr || !id) return { ok: false, error: "Not connected to a router." };
+      return mutateRouterBlockedContact(addr, id, "del", String(number).slice(0, 32));
+    },
 
     listHistory: async () => history.list(),
     deleteHistory: async (id) => history.remove(String(id)),
@@ -266,10 +316,16 @@ async function main(): Promise<void> {
       try {
         if (!backend.engine.running) await startIdleEngine();
         const reply = await backend.engine.request<{
-          devices: { name: string; inputs: number; outputs: number }[];
+          devices: { name: string; inputs: number; outputs: number; transport?: string; sampleRate?: number }[];
         }>("devices");
         return {
-          devices: reply.devices.map((d) => ({ name: d.name, input: d.inputs > 0, output: d.outputs > 0 })),
+          devices: reply.devices.map((d) => ({
+            name: d.name,
+            input: d.inputs > 0,
+            output: d.outputs > 0,
+            transport: d.transport,
+            sampleRate: d.sampleRate,
+          })),
           input: inputDevice,
           output: outputDevice,
         } satisfies AudioDevices;

@@ -2,6 +2,20 @@ export type Platform = "darwin" | "win32" | "linux";
 
 export type RouterSource = "dns" | "gateway" | "mdns" | "fallback" | "manual";
 
+/** Non-PII router service capability flags from `/request_account` (HTTPS 7443). */
+export interface RouterCapabilities {
+  callWaiting: boolean;
+  callBlocking: boolean;
+  voicemail: boolean;
+  sms: boolean;
+}
+
+/** Non-PII upstream reachability flags from `/getSrvReachabilityDetails` (HTTPS 7443). */
+export interface RouterReachability {
+  pcscf: string;
+  ccs: string;
+}
+
 /** Non-PII health snapshot from the router's local management endpoint (HTTPS 7443). */
 export interface RouterOntStatus {
   model: string;
@@ -11,6 +25,8 @@ export interface RouterOntStatus {
   imsRegistered: boolean | null;
   /** Whether the router reports WAN IPv6 available, or null if unknown. */
   ipv6Available: boolean | null;
+  capabilities?: RouterCapabilities;
+  reachability?: RouterReachability;
 }
 
 export interface RouterInfo {
@@ -149,6 +165,8 @@ export interface AppState {
   line: LineState;
   router: RouterInfo | null;
   call: CallInfo | null;
+  /** Second simultaneous call: either an incoming call waiting or a held call. */
+  secondaryCall: CallInfo | null;
   missedCount: number;
   settings: Settings;
   engine: EngineStatus;
@@ -168,6 +186,9 @@ export interface AudioDevice {
   name: string;
   input: boolean;
   output: boolean;
+  /** Hardware transport on macOS (e.g. "bluetooth", "usb", "builtin", "virtual", "hdmi"). */
+  transport?: string;
+  sampleRate?: number;
 }
 
 export interface AudioDevices {
@@ -203,11 +224,20 @@ export interface Api {
 
   dial(number: string): Promise<ActionResult>;
   answer(): Promise<ActionResult>;
+  answerSecondary(): Promise<ActionResult>;
+  declineSecondary(): Promise<void>;
+  swapCalls(): Promise<ActionResult>;
   hangup(): Promise<void>;
   setMuted(muted: boolean): Promise<void>;
   setHold(held: boolean): Promise<void>;
   sendDtmf(digits: string): Promise<void>;
   dismissCall(): Promise<void>;
+
+  getCallWaiting(): Promise<ActionResult & { enabled?: boolean }>;
+  setCallWaiting(enabled: boolean): Promise<ActionResult & { enabled?: boolean }>;
+  listBlockedContacts(): Promise<ActionResult & { contacts?: string[] }>;
+  blockContact(number: string): Promise<ActionResult>;
+  unblockContact(number: string): Promise<ActionResult>;
 
   listHistory(): Promise<HistoryEntry[]>;
   deleteHistory(id: string): Promise<void>;
@@ -236,11 +266,19 @@ export const API_METHODS = [
   "disconnect",
   "dial",
   "answer",
+  "answerSecondary",
+  "declineSecondary",
+  "swapCalls",
   "hangup",
   "setMuted",
   "setHold",
   "sendDtmf",
   "dismissCall",
+  "getCallWaiting",
+  "setCallWaiting",
+  "listBlockedContacts",
+  "blockContact",
+  "unblockContact",
   "listHistory",
   "deleteHistory",
   "clearHistory",
@@ -261,6 +299,7 @@ export interface ApiEvents {
   history: HistoryEntry[];
   level: AudioLevel;
   navigate: MainView;
+  devicesChanged: undefined;
 }
 
 export type Bridge = Api & {

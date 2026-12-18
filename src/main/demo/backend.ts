@@ -203,6 +203,16 @@ export function createDemoBackend(knownDeviceId?: string): Backend & { engine: D
       juiceVersion: "1.5.5",
       imsRegistered: true,
       ipv6Available: true,
+      capabilities: {
+        callWaiting: true,
+        callBlocking: true,
+        voicemail: true,
+        sms: false,
+      },
+      reachability: {
+        pcscf: "Reachable",
+        ccs: "Reachable",
+      },
     }),
     engine: new DemoEngine(),
     ensureMicrophone: async () => true,
