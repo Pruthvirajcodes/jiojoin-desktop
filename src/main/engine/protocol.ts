@@ -39,6 +39,7 @@ export type EngineEvent =
       elsewhere?: boolean;
     }
   | { event: "busyReject"; number: string; name: string }
+  | { event: "audioError"; error: string }
   | { event: "level"; mic: number; speaker: number };
 
 export class EngineError extends Error {
