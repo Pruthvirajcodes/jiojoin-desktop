@@ -278,6 +278,8 @@ describe.skipIf(!runnable)("engine on the wire", () => {
     );
     expect(headers(invite, "p-access-network-info")).toEqual([PANI]);
     expect(header(invite, "p-preferred-identity")).toBe("<sip:+915550100123@xx.wln.ims.example.test>");
+    expect(header(invite, "p-early-media")).toBe("supported");
+    expect(header(invite, "x-client")).toBe("JSE");
     expect(header(invite, "contact")).toContain(INSTANCE);
     expect(header(invite, "contact")).toContain("+g.3gpp.icsi-ref=");
     expect(header(invite, "supported")).toMatch(/100rel/);
@@ -348,6 +350,7 @@ describe.skipIf(!runnable)("engine on the wire", () => {
     expect(header(ringing, "call-id")).toBe("incoming-call-1");
     expect(headers(ringing, "p-access-network-info")).toEqual([PANI]);
     expect(header(ringing, "user-agent")).toMatch(/^JioJoinDesktop\/\S+ JUICEJSE\/\S+$/);
+    expect(header(ringing, "x-client")).toBe("JSE");
 
     await engine.request("hangup");
     const declined = await gateway.next(
@@ -448,6 +451,7 @@ describe.skipIf(!runnable)("engine on the wire", () => {
     );
     expect(headers(ok, "p-access-network-info")).toEqual([PANI]);
     expect(header(ok, "user-agent")).toMatch(/^JioJoinDesktop\/\S+ JUICEJSE\/\S+$/);
+    expect(header(ok, "x-client")).toBe("JSE");
     expect(header(ok, "contact")).toContain(INSTANCE);
     expect(header(ok, "contact")).toContain('+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"');
     expect(header(ok, "contact")).not.toContain("+g.3gpp.iari-ref=");
