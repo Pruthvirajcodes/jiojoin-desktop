@@ -51,7 +51,7 @@ function AudioPopover() {
 }
 
 /** Takes over the window for the length of a call. */
-export function CallView({ call }: { call: CallInfo }) {
+export function CallView({ call, secondaryCall }: { call: CallInfo; secondaryCall?: CallInfo | null }) {
   const [keypad, setKeypad] = useState(false);
   const [tones, setTones] = useState("");
   const [redialError, setRedialError] = useState("");
@@ -88,6 +88,40 @@ export function CallView({ call }: { call: CallInfo }) {
   return (
     <div className="bg-background flex h-full flex-col">
       <div className="drag h-[52px] shrink-0" />
+      {secondaryCall && secondaryCall.state !== "ended" && (
+        <div
+          role="status"
+          className="bg-card mx-6 mb-2 flex items-center gap-3 rounded-xl border px-3.5 py-2.5 text-sm"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-medium tabular-nums">
+              {formatNumber(secondaryCall.number) || secondaryCall.name || "Unknown caller"}
+            </p>
+            <p className="text-muted-foreground text-xs">
+              {secondaryCall.state === "incoming" ? "Call waiting" : "On hold"}
+            </p>
+          </div>
+          {secondaryCall.state === "incoming" ? (
+            <div className="flex gap-1.5">
+              <Button variant="outline" size="sm" onClick={() => void window.jiojoin.declineSecondary()}>
+                Decline
+              </Button>
+              <Button variant="call" size="sm" onClick={() => void window.jiojoin.answerSecondary()}>
+                Hold &amp; Answer
+              </Button>
+            </div>
+          ) : (
+            <div className="flex gap-1.5">
+              <Button variant="outline" size="sm" onClick={() => void window.jiojoin.swapCalls()}>
+                Swap
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => void window.jiojoin.declineSecondary()}>
+                End
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
       <div className="flex flex-1 flex-col items-center justify-between px-8 pb-8">
         <div className={cn("flex flex-col items-center justify-center text-center", keypad ? "min-h-16" : "min-h-28")}>
           {keypad ? (

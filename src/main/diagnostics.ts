@@ -42,6 +42,17 @@ export function buildDiagnostics(state: AppState, history: HistoryEntry[], logge
           `ONT firmware: ${state.router.ont.firmware || "-"} (JUICE ${state.router.ont.juiceVersion || "-"})`,
           `Router IMS registered: ${state.router.ont.imsRegistered === null ? "unknown" : state.router.ont.imsRegistered ? "yes" : "no"}`,
           `Router WAN IPv6: ${state.router.ont.ipv6Available === null ? "unknown" : state.router.ont.ipv6Available ? "yes" : "no"}`,
+          ...(state.router.ont.reachability
+            ? [
+                `Router P-CSCF reachability: ${state.router.ont.reachability.pcscf || "-"}`,
+                `Router CCS reachability: ${state.router.ont.reachability.ccs || "-"}`,
+              ]
+            : []),
+          ...(state.router.ont.capabilities
+            ? [
+                `Router features: callWaiting=${state.router.ont.capabilities.callWaiting} callBlocking=${state.router.ont.capabilities.callBlocking} voicemail=${state.router.ont.capabilities.voicemail} sms=${state.router.ont.capabilities.sms}`,
+              ]
+            : []),
         ]
       : []),
     `Manual override: ${state.settings.routerOverride ? "yes" : "no"}`,

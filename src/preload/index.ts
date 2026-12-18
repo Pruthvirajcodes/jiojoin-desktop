@@ -7,7 +7,7 @@ const api = Object.fromEntries(
   API_METHODS.map((method) => [method, (...args: unknown[]) => ipcRenderer.invoke(`api:${method}`, ...args)]),
 ) as unknown as Api;
 
-const EVENTS: readonly (keyof ApiEvents)[] = ["state", "history", "level", "navigate"];
+const EVENTS: readonly (keyof ApiEvents)[] = ["state", "history", "level", "navigate", "devicesChanged"];
 
 const bridge: Bridge = {
   ...api,

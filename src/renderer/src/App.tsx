@@ -207,7 +207,7 @@ export function App() {
 
   if (!state || settingUp === null) return <div className="drag h-full" />;
   // A call can ring while the "You're all set" screen is still up.
-  if (state.call) return <CallView call={state.call} />;
+  if (state.call) return <CallView call={state.call} secondaryCall={state.secondaryCall} />;
   if (settingUp) return <Onboarding state={state} onDone={() => setSettingUp(false)} />;
   return <Shell state={state} />;
 }

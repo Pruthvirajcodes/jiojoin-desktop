@@ -38,6 +38,10 @@ export class CallsController {
   private call: CallInfo | null = null;
   /** The engine's id for the current call, so commands can't land on a different one. */
   private engineCallId: number | null = null;
+  /** Second simultaneous call: either an incoming waiting call or a held call. */
+  private secondary: CallInfo | null = null;
+  private secondaryEngineCallId: number | null = null;
+  private secondaryEndedByUser = false;
   /** Guards against duplicate Answer clicks while mic check / IPC is in flight. */
   private answeringCallId: string | null = null;
   /** Guards against duplicate Dial clicks while mic check is in flight. */
@@ -48,7 +52,10 @@ export class CallsController {
   constructor(private readonly deps: Deps) {}
 
   get active(): boolean {
-    return this.call !== null && this.call.state !== "ended";
+    return (
+      (this.call !== null && this.call.state !== "ended") ||
+      (this.secondary !== null && this.secondary.state !== "ended")
+    );
   }
 
   async dial(raw: string): Promise<ActionResult> {
@@ -141,6 +148,57 @@ export class CallsController {
     }
   }
 
+  /** Answers a waiting 2nd incoming call (putting the primary call on hold). */
+  async answerSecondary(): Promise<ActionResult> {
+    const waiting = this.secondary;
+    const callId = this.secondaryEngineCallId;
+    if (waiting?.state !== "incoming" || callId === null) {
+      return { ok: false, error: "There's no waiting call to answer." };
+    }
+    try {
+      await this.deps.backend.engine.request("answer", { callId });
+      // Mirror the engine's slot swap locally so controls immediately target the answered call.
+      const prevPrimary = this.call;
+      const prevPrimaryId = this.engineCallId;
+      this.engineCallId = callId;
+      this.secondaryEngineCallId = prevPrimaryId;
+      this.setCall({ ...waiting, state: "connecting" });
+      this.setSecondary(prevPrimary ? { ...prevPrimary, held: true } : null);
+      return { ok: true };
+    } catch (error) {
+      log.warn("call", `answer secondary failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false, error: "The waiting call couldn't be answered." };
+    }
+  }
+
+  async declineSecondary(): Promise<void> {
+    if (!this.secondary || this.secondaryEngineCallId === null) return;
+    this.secondaryEndedByUser = true;
+    const callId = this.secondaryEngineCallId;
+    await this.deps.backend.engine.request("hangup", { callId }).catch(() => {
+      this.finishSecondary({ text: "Call declined", failed: false });
+    });
+  }
+
+  async swapCalls(): Promise<ActionResult> {
+    if (!this.call || !this.secondary || this.secondary.state === "incoming") {
+      return { ok: false, error: "No held call to swap." };
+    }
+    try {
+      await this.deps.backend.engine.request("swap");
+      const prevPrimary = this.call;
+      const prevPrimaryId = this.engineCallId;
+      this.engineCallId = this.secondaryEngineCallId;
+      this.secondaryEngineCallId = prevPrimaryId;
+      this.setCall({ ...this.secondary, held: false });
+      this.setSecondary({ ...prevPrimary, held: true });
+      return { ok: true };
+    } catch (error) {
+      log.warn("call", `swap failed: ${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false, error: "Couldn't swap calls." };
+    }
+  }
+
   /** Shows why an action failed on the call screen and returns it to the caller. */
   private notice(error: string): ActionResult {
     if (this.call) this.setCall({ ...this.call, notice: error });
@@ -204,6 +262,28 @@ export class CallsController {
     }
     if (event.event !== "call") return;
 
+    // Engine promoted the secondary call into the primary slot after the primary ended.
+    if (!event.secondary && this.secondary && this.secondaryEngineCallId === event.callId) {
+      const promoted = this.secondary;
+      this.secondary = null;
+      this.secondaryEngineCallId = null;
+      this.deps.store.update({ secondaryCall: null });
+      this.engineCallId = event.callId;
+      this.setCall({
+        ...promoted,
+        state: STATE_MAP[event.state],
+        held: event.held,
+        remoteHeld: event.remoteHeld,
+      });
+      return;
+    }
+
+    // Route secondary (call-waiting / held) call events cleanly without disturbing the primary call.
+    if (event.secondary || (this.secondaryEngineCallId !== null && event.callId === this.secondaryEngineCallId)) {
+      this.handleSecondaryEvent(event);
+      return;
+    }
+
     // Glare: an incoming call arrived from the engine before our pending dial
     // RPC got a callId. Adopt the real incoming call so dial's rejection won't
     // wipe out the ringing UI.
@@ -217,24 +297,26 @@ export class CallsController {
 
     if (!this.call || this.call.state === "ended" || incomingGlare) {
       if (event.direction !== "in" || event.state === "ended") return;
+      const initialState = STATE_MAP[event.state];
       this.engineCallId = event.callId;
       this.endedByUser = false;
-      log.info("call", `incoming call ringing (engine id ${event.callId})`);
+      log.info("call", `incoming call ${initialState} (engine id ${event.callId})`);
       this.setCall({
         id: randomUUID(),
         direction: "incoming",
         number: canonicalNumber(event.number),
         name: event.name,
-        state: "incoming",
+        state: initialState,
         startedAt: Date.now(),
-        muted: false,
-        held: false,
-        remoteHeld: false,
-        codec: "",
+        answeredAt: initialState === "active" ? Date.now() : undefined,
+        muted: event.muted,
+        held: event.held,
+        remoteHeld: event.remoteHeld,
+        codec: event.codec ?? "",
         endReason: "",
         failed: false,
       });
-      if (this.call) this.deps.onIncoming(this.call);
+      if (initialState === "incoming" && this.call) this.deps.onIncoming(this.call);
       return;
     }
 
@@ -263,7 +345,77 @@ export class CallsController {
 
   /** The engine went away (crashed, or was retired on purpose) with a call still up. */
   handleEngineStopped(outcome: { text: string; failed: boolean }): void {
+    if (this.secondary) this.finishSecondary(outcome);
     if (this.active) this.finish(outcome);
+  }
+
+  private handleSecondaryEvent(event: EngineCallEvent): void {
+    if (!this.secondary) {
+      if (event.state === "ended") return;
+      this.secondaryEngineCallId = event.callId;
+      this.secondaryEndedByUser = false;
+      this.setSecondary({
+        id: randomUUID(),
+        direction: event.direction === "in" ? "incoming" : "outgoing",
+        number: canonicalNumber(event.number),
+        name: event.name,
+        state: STATE_MAP[event.state],
+        startedAt: Date.now(),
+        muted: false,
+        held: event.held,
+        remoteHeld: event.remoteHeld,
+        codec: event.codec ?? "",
+        endReason: "",
+        failed: false,
+      });
+      return;
+    }
+    if (event.state === "ended") {
+      if (this.secondary.answeredAt) {
+        this.finishSecondary({ text: "Call ended", failed: false });
+      } else if (event.elsewhere) {
+        this.finishSecondary({ text: "Answered on another device", failed: false, answeredElsewhere: true });
+      } else {
+        this.finishSecondary({
+          text: this.secondaryEndedByUser ? "Call declined" : "Missed call",
+          failed: false,
+        });
+      }
+      return;
+    }
+    const state = STATE_MAP[event.state];
+    this.setSecondary({
+      ...this.secondary,
+      state,
+      held: event.held,
+      remoteHeld: event.remoteHeld,
+      codec: event.codec ?? this.secondary.codec,
+      answeredAt: state === "active" ? (this.secondary.answeredAt ?? Date.now()) : this.secondary.answeredAt,
+    });
+  }
+
+  private finishSecondary(outcome: { text: string; failed: boolean; answeredElsewhere?: boolean }): void {
+    const call = this.secondary;
+    if (!call) return;
+    const durationSec = call.answeredAt ? Math.round((Date.now() - call.answeredAt) / 1000) : 0;
+    const missed =
+      call.direction === "incoming" && !call.answeredAt && !this.secondaryEndedByUser && !outcome.answeredElsewhere;
+    this.deps.history.add({
+      kind: missed ? "missed" : outcome.failed ? "failed" : call.direction,
+      number: call.number,
+      name: call.name,
+      at: call.startedAt,
+      durationSec,
+      reason: call.answeredAt ? "" : outcome.text,
+    });
+    this.secondaryEngineCallId = null;
+    this.secondaryEndedByUser = false;
+    this.setSecondary(null);
+  }
+
+  private setSecondary(call: CallInfo | null): void {
+    this.secondary = call;
+    this.deps.store.update({ secondaryCall: call });
   }
 
   private finishFromEngine(event: EngineCallEvent): void {

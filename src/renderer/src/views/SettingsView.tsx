@@ -105,8 +105,97 @@ export function SettingsView({ state }: { state: AppState }) {
   const [exported, setExported] = useState("");
   const [toneError, setToneError] = useState("");
   const [releaseSlot, setReleaseSlot] = useState(false);
+  const [callWaiting, setCallWaiting] = useState<boolean | null>(null);
+  const [callWaitingBusy, setCallWaitingBusy] = useState(false);
+  const [callWaitingError, setCallWaitingError] = useState("");
+  const [blocked, setBlocked] = useState<string[]>([]);
+  const [blockDraft, setBlockDraft] = useState("");
+  const [blockBusy, setBlockBusy] = useState(false);
+  const [blockError, setBlockError] = useState("");
   const summary = summariseLine(line);
   const trayName = state.platform === "darwin" ? "menu bar" : "system tray";
+  const supportsCallWaiting = router?.ont?.capabilities?.callWaiting === true;
+  const supportsCallBlocking = router?.ont?.capabilities?.callBlocking === true;
+
+  useEffect(() => {
+    if (!supportsCallBlocking || line.status !== "registered") return;
+    let cancelled = false;
+    void window.jiojoin.listBlockedContacts().then((res) => {
+      if (cancelled) return;
+      if (res.ok && res.contacts) {
+        setBlocked(res.contacts);
+        setBlockError("");
+      } else if (res.error) {
+        setBlockError(res.error);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [supportsCallBlocking, line.status, router?.address]);
+
+  const refreshBlocked = async () => {
+    const res = await window.jiojoin.listBlockedContacts();
+    if (res.ok && res.contacts) {
+      setBlocked(res.contacts);
+      setBlockError("");
+    } else if (res.error) {
+      setBlockError(res.error);
+    }
+  };
+
+  const addBlocked = async () => {
+    const num = blockDraft.trim();
+    if (!num) return;
+    setBlockBusy(true);
+    setBlockError("");
+    const res = await window.jiojoin.blockContact(num);
+    if (res.ok) {
+      setBlockDraft("");
+      await refreshBlocked();
+    } else {
+      setBlockError(res.error ?? "Couldn't block that number.");
+    }
+    setBlockBusy(false);
+  };
+
+  const removeBlocked = async (num: string) => {
+    setBlockBusy(true);
+    setBlockError("");
+    const res = await window.jiojoin.unblockContact(num);
+    if (res.ok) {
+      await refreshBlocked();
+    } else {
+      setBlockError(res.error ?? "Couldn't unblock that number.");
+    }
+    setBlockBusy(false);
+  };
+
+  useEffect(() => {
+    if (!supportsCallWaiting || line.status !== "registered") return;
+    let cancelled = false;
+    void window.jiojoin.getCallWaiting().then((res) => {
+      if (cancelled) return;
+      if (res.ok && typeof res.enabled === "boolean") {
+        setCallWaiting(res.enabled);
+        setCallWaitingError("");
+      } else if (res.error) {
+        setCallWaitingError(res.error);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [supportsCallWaiting, line.status, router?.address]);
+
+  const toggleCallWaiting = async (next: boolean) => {
+    setCallWaitingBusy(true);
+    setCallWaitingError("");
+    const res = await window.jiojoin.setCallWaiting(next);
+    setCallWaitingBusy(false);
+    if (res.ok && typeof res.enabled === "boolean") setCallWaiting(res.enabled);
+    else setCallWaitingError(res.error ?? "Couldn't update call waiting.");
+  };
 
   const saveRouter = () => {
     if (routerDraft.trim() !== settings.routerOverride) {
@@ -174,6 +263,65 @@ export function SettingsView({ state }: { state: AppState }) {
               )}
             </span>
           </Row>
+          {supportsCallWaiting && (
+            <Row>
+              <RowText
+                title="Call waiting"
+                detail={callWaitingError || "Let a second call ring while you're already on a call."}
+              />
+              <Switch
+                aria-label="Call waiting"
+                checked={callWaiting === true}
+                disabled={callWaitingBusy || line.status !== "registered"}
+                onCheckedChange={(on) => void toggleCallWaiting(on)}
+              />
+            </Row>
+          )}
+          {supportsCallBlocking && (
+            <div className="grid gap-2.5 px-4 py-3">
+              <RowText
+                title="Blocked numbers"
+                detail={blockError || "Blocked on your JioFiber router across all devices."}
+              />
+              <div className="flex items-center gap-2">
+                <Input
+                  value={blockDraft}
+                  onChange={(e) => setBlockDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void addBlocked();
+                  }}
+                  placeholder="Number to block"
+                  disabled={blockBusy || line.status !== "registered"}
+                  className="h-8 text-sm tabular-nums"
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={blockBusy || !blockDraft.trim() || line.status !== "registered"}
+                  onClick={() => void addBlocked()}
+                >
+                  Block
+                </Button>
+              </div>
+              {blocked.length > 0 && (
+                <ul className="divide-border divide-y rounded-lg border">
+                  {blocked.map((num) => (
+                    <li key={num} className="flex items-center justify-between px-3 py-1.5 text-sm">
+                      <span className="selectable tabular-nums">{num}</span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={blockBusy}
+                        onClick={() => void removeBlocked(num)}
+                      >
+                        Unblock
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </Section>
 
         <Section title="Audio">
