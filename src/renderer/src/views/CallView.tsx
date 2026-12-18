@@ -54,6 +54,7 @@ function AudioPopover() {
 export function CallView({ call }: { call: CallInfo }) {
   const [keypad, setKeypad] = useState(false);
   const [tones, setTones] = useState("");
+  const [redialError, setRedialError] = useState("");
   const live = call.state === "active";
   const now = useNow(live && !call.held);
   const title = formatNumber(call.number) || call.name || "Unknown caller";
@@ -62,6 +63,11 @@ export function CallView({ call }: { call: CallInfo }) {
   useEffect(() => {
     if (!live) setKeypad(false);
   }, [live]);
+
+  useEffect(() => {
+    setTones("");
+    setRedialError("");
+  }, [call.id]);
 
   const sendTone = (digit: string) => {
     setTones((current) => (current + digit).slice(-24));
@@ -113,9 +119,9 @@ export function CallView({ call }: { call: CallInfo }) {
 
         {keypad && <Keypad onKey={sendTone} />}
 
-        {call.notice && call.state !== "ended" && (
+        {((call.notice && call.state !== "ended") || (ended && redialError)) && (
           <p role="alert" className="text-destructive max-w-xs text-center text-sm">
-            {call.notice}
+            {ended ? redialError : call.notice}
           </p>
         )}
 
@@ -131,7 +137,14 @@ export function CallView({ call }: { call: CallInfo }) {
         ) : ended ? (
           <div className="flex gap-2">
             {call.failed && call.direction === "outgoing" && call.number !== "" && (
-              <Button variant="outline" onClick={() => void window.jiojoin.dial(call.number)}>
+              <Button
+                variant="outline"
+                onClick={async () => {
+                  setRedialError("");
+                  const result = await window.jiojoin.dial(call.number);
+                  if (!result.ok) setRedialError(result.error ?? "Couldn't start the call.");
+                }}
+              >
                 Call again
               </Button>
             )}

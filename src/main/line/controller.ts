@@ -194,6 +194,8 @@ export class LineController {
       const line = reply.line;
       log.addSecret(line.password);
       log.addSecret(line.authUser);
+      log.addSecret(line.homeDomain);
+      log.addSecret(line.realm);
       log.addSecret(numberFromIdentity(line.publicIdentity));
       log.addSecret(line.instanceId);
       log.addSecret(line.psoltid);
@@ -202,14 +204,20 @@ export class LineController {
       const localAddress = await backend.localAddressFor(router.address);
       if (stale()) return;
       const hello = await backend.engine.start();
-      if (stale()) return;
+      if (stale()) {
+        // Disconnect/sign-out or a newer attempt landed while the engine was starting.
+        void backend.engine.stop();
+        return;
+      }
       store.update({
         engine: { ready: true, version: hello.engine, codecs: hello.codecs, error: "" },
       });
       const { inputDevice, outputDevice } = store.get().settings;
       await backend.engine
         .request("setDevices", { input: inputDevice, output: outputDevice })
-        .catch(() => {});
+        .catch((err) => {
+          log.warn("line", `couldn't apply saved audio devices: ${err instanceof Error ? err.message : String(err)}`);
+        });
       // The gateway holds a LAN registration until its own upstream one is up.
       // Armed before the request: the engine's "registered" event can be
       // handled before this await resumes, and must find the timer to clear.

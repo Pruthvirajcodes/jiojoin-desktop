@@ -1,7 +1,7 @@
 import { Clock, Phone, PhoneIncoming, PhoneMissed, PhoneOff, PhoneOutgoing, X } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { formatNumber } from "@shared/phone";
-import type { HistoryEntry, HistoryKind } from "@shared/types";
+import type { ActionResult, HistoryEntry, HistoryKind } from "@shared/types";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -40,9 +40,16 @@ export function RecentsView({
   entries: HistoryEntry[] | null;
   banner?: ReactNode;
   canCall: boolean;
-  onCall(number: string): void;
+  onCall(number: string): Promise<ActionResult>;
 }) {
   const [filter, setFilter] = useState<"all" | "missed">("all");
+  const [callError, setCallError] = useState("");
+
+  const callNumber = async (target: string) => {
+    setCallError("");
+    const result = await onCall(target);
+    if (!result.ok) setCallError(result.error ?? "Couldn't start the call.");
+  };
 
   // Opening Recents is what acknowledges missed calls.
   useEffect(() => {
@@ -94,6 +101,11 @@ export function RecentsView({
         </AlertDialog>
       </header>
       {banner}
+      {callError && (
+        <p role="alert" className="text-destructive mx-4 mt-2 text-center text-[13px]">
+          {callError}
+        </p>
+      )}
 
       {entries === null ? null : shown.length === 0 ? (
         <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2 pb-16 text-center">
@@ -124,7 +136,7 @@ export function RecentsView({
                 )}
                 <div
                   className="group hover:bg-muted focus-within:bg-muted flex h-14 items-center gap-3 rounded-lg px-3"
-                  onDoubleClick={() => dialable && canCall && onCall(entry.number)}
+                  onDoubleClick={() => dialable && canCall && void callNumber(entry.number)}
                 >
                   <Icon
                     className={cn("size-[18px] shrink-0", alert ? "text-destructive" : "text-muted-foreground")}
@@ -160,7 +172,7 @@ export function RecentsView({
                         variant="call"
                         disabled={!canCall}
                         aria-label={`Call ${number}`}
-                        onClick={() => onCall(entry.number)}
+                        onClick={() => void callNumber(entry.number)}
                       >
                         <Phone fill="currentColor" strokeWidth={0} />
                         Call

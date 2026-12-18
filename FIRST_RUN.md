@@ -4,9 +4,8 @@ This takes about five minutes. Keep the phone whose number is registered with yo
 
 ## Before you start
 
-- This computer must be on your JioFiber / AirFiber network (Wi-Fi or LAN), with no VPN.
+- This computer must be on your JioFiber / AirFiber network (Wi-Fi or LAN), with no VPN. If you use your own Wi-Fi router or mesh in front of the Jio router, connect directly to the Jio router or enter its LAN IP in Settings.
 - **Your line has a device limit.** The router keeps a short list of devices allowed to use the line (6 on the lines we've seen, counting Jio's own phone and TV apps). If the list is full, adding this computer silently removes the device that was added longest ago, which then stops ringing until it is confirmed again.
-- Quit the old "JioJoin for Mac" for this test. The two can be registered at the same time, but then both ring and it is hard to tell which one you are testing.
 
 ## 1. Install and open
 
@@ -38,11 +37,11 @@ Within a few seconds the bottom-left of the window should read **Connected**. Th
 - **"Your router doesn't recognise this device."** The router has dropped this computer from its list: someone removed it in JioHome, a newer device took its place, or the router's voice settings were reset. Click **Authorise…** and request a code. If you were just on another network, click **Check again** first.
 - **The code isn't accepted.** Click **Send a new code** and use the newest text.
 - **One-way or no audio.** Check Settings → Audio (**Test microphone**, **Play test tone**), then try the call again.
-- **Getting help.** Settings → Help → **Export…** writes a report with numbers, names and device ids removed. The log is at `logs/app.log` inside the app data folder (on macOS: `~/Library/Application Support/JioJoin Desktop/logs/app.log`) and is redacted the same way.
+- **Getting help.** Settings → Help → **Export…** writes a report with numbers, names, telecom circle and device ids removed. The log is at `logs/app.log` inside the app data folder (macOS: `~/Library/Application Support/JioJoin Desktop/logs/app.log`, Linux: `~/.config/JioJoin Desktop/logs/app.log`, Windows: `%APPDATA%\JioJoin Desktop\logs\app.log`) and is redacted the same way.
 
 ## Good to know
 
 - Turn on **Settings → General → Open at login**. The router cannot wake a closed app, so calls only ring while JioJoin is running.
-- **Sign out** removes your line's details and call history from this computer, but keeps its device ID. If the router still has it on its list, signing in again needs no code and doesn't use up another slot.
+- **Sign out** removes your line's details and call history from this computer, and keeps its device ID by default so signing back in needs no code. Tick **Also remove this computer from the router's device list** in the Sign out dialog to free your slot on the household device limit.
 - **Linux:** the sign-in is kept in your desktop's keyring (Secret Service, such as GNOME Keyring or KWallet). Without one, it is kept in a file only your user can read, and Settings says so.
 - If you rebuild the app yourself, macOS may ask once for your login password so the new build can read its saved sign-in from the keychain. Choose **Always Allow**.

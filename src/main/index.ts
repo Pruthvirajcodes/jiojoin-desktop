@@ -1,5 +1,5 @@
 import { writeFileSync } from "node:fs";
-import { hostname, networkInterfaces } from "node:os";
+import { homedir, hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import {
   Menu,
@@ -82,6 +82,7 @@ if (!app.requestSingleInstanceLock()) {
 
 async function main(): Promise<void> {
   log.setFile(dataPath("logs/app.log"));
+  log.addSecret(homedir());
   log.info("app", `starting ${app.getVersion()} on ${process.platform}${demo ? " (demo)" : ""}`);
 
   const settings: Settings = { ...DEFAULT_SETTINGS, ...readJson<Partial<Settings>>(dataPath("settings.json"), {}) };
@@ -356,12 +357,24 @@ async function main(): Promise<void> {
     showMainWindow: async (view) => windows.showMain(isView(view) ? view : undefined),
   };
 
+  let idleStart: Promise<void> | null = null;
   /** Settings can list devices and run the meter before the line is up. */
   async function startIdleEngine(): Promise<void> {
-    const hello = await backend.engine.start();
-    store.update({ engine: { ready: true, version: hello.engine, codecs: hello.codecs, error: "" } });
-    const { inputDevice, outputDevice } = store.get().settings;
-    await backend.engine.request("setDevices", { input: inputDevice, output: outputDevice }).catch(() => {});
+    if (line.status === "connecting") {
+      throw new Error("The calling engine is connecting; try again in a moment.");
+    }
+    if (idleStart) return idleStart;
+    idleStart = (async () => {
+      const hello = await backend.engine.start();
+      store.update({ engine: { ready: true, version: hello.engine, codecs: hello.codecs, error: "" } });
+      const { inputDevice, outputDevice } = store.get().settings;
+      await backend.engine.request("setDevices", { input: inputDevice, output: outputDevice }).catch(() => {});
+    })();
+    try {
+      await idleStart;
+    } finally {
+      idleStart = null;
+    }
   }
 
   async function engineAction(cmd: string, params: Record<string, unknown> = {}) {
@@ -399,6 +412,9 @@ async function main(): Promise<void> {
     event.preventDefault();
     engineStopped = true;
     tray.destroy();
+    // Cancel retries and any in-flight connect attempt before stopping the
+    // engine so a retry timer cannot spawn a fresh child during shutdown.
+    line.dispatch({ type: "disconnect" });
     // Give the engine a moment to remove its registration from the router.
     // Quit on a later tick: Electron ignores app.quit() while it is still
     // unwinding the will-quit it was just told to cancel.

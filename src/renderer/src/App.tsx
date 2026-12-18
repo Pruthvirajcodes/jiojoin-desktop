@@ -166,7 +166,7 @@ function Shell({ state }: { state: AppState }) {
               entries={history}
               banner={banner}
               canCall={state.line.status === "registered"}
-              onCall={(target) => void window.jiojoin.dial(target)}
+              onCall={(target) => window.jiojoin.dial(target)}
             />
           )}
           {view === "settings" && <SettingsView state={state} />}
