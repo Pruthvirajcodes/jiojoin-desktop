@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EngineProcess } from "../src/main/engine/process";
 
 const binary =
@@ -16,6 +16,27 @@ const binary =
 
 // Needs the native engine: run `bun run engine:build` first.
 describe.skipIf(!existsSync(binary))("engine sidecar", () => {
+  it("sends a fresh meter sample on every start without repeating unchanged silence", async () => {
+    process.env.JIOJOIN_ENGINE_NULL_AUDIO = "1";
+    const engine = new EngineProcess(binary);
+    const levels: number[] = [];
+    engine.onEvent = (e) => {
+      if (e.event === "level") levels.push(e.mic);
+    };
+    try {
+      await engine.start();
+      for (let run = 1; run <= 2; run++) {
+        await engine.request("meter", { on: true });
+        await vi.waitFor(() => expect(levels.length).toBeGreaterThanOrEqual(run));
+        await new Promise((resolve) => setTimeout(resolve, 245));
+        await engine.request("meter", { on: false });
+        expect(levels).toEqual(Array(run).fill(0));
+      }
+    } finally {
+      await engine.stop();
+    }
+  });
+
   it("starts, answers its handshake, and has TLS and both AMR codecs", async () => {
     process.env.JIOJOIN_ENGINE_NULL_AUDIO = "1";
     const engine = new EngineProcess(binary);

@@ -99,11 +99,10 @@ static void jb_close(jb *b, char bracket)
     b->need_comma = 1;
 }
 
-static const char *jb_end(jb *b)
+static void jb_end(jb *b)
 {
     b->buf[b->len++] = '}';
-    b->buf[b->len] = '\0';
-    return b->buf;
+    b->buf[b->len++] = '\n';
 }
 
 #endif

@@ -83,6 +83,8 @@ static struct engine {
     pjsua_conf_port_id ring_slot, ringback_slot, waiting_slot, test_slot, null_slot;
     pj_bool_t ring_on, ringback_on, waiting_on, meter_on, muted;
     uintptr_t meter_gen, test_tone_gen;
+    pj_bool_t meter_sampled;
+    unsigned meter_rx, meter_tx;
     pj_bool_t fallback;
     unsigned recoveries;
     pj_bool_t ca_listening;
@@ -105,14 +107,27 @@ static void state_unlock(void)
 /* Output                                                             */
 /* ------------------------------------------------------------------ */
 
-static void emit(jb *b)
+static pjsua_call_id primary_call(void)
 {
-    const char *line = jb_end(b);
+    pjsua_call_id id;
+    state_lock();
+    id = g.call;
+    state_unlock();
+    return id;
+}
+
+static void emit_line(const char *line, size_t length)
+{
     if (g.out_mutex) pj_mutex_lock(g.out_mutex);
-    fputs(line, g.out);
-    fputc('\n', g.out);
+    fwrite(line, 1, length, g.out);
     fflush(g.out);
     if (g.out_mutex) pj_mutex_unlock(g.out_mutex);
+}
+
+static void emit(jb *b)
+{
+    jb_end(b);
+    emit_line(b->buf, b->len);
 }
 
 static void log_cb(int level, const char *data, int len)
@@ -565,8 +580,11 @@ static void on_call_media_state(pjsua_call_id call_id);
 
 static pj_bool_t audio_needed(void)
 {
-    return g.call != PJSUA_INVALID_ID || g.meter_on || g.ring_on ||
-           g.ringback_on || g.waiting_on;
+    state_lock();
+    pj_bool_t needed = g.call != PJSUA_INVALID_ID || g.meter_on || g.ring_on ||
+                       g.ringback_on || g.waiting_on;
+    state_unlock();
+    return needed;
 }
 
 /* Reopening a device does not recreate conference edges whose first
@@ -586,7 +604,8 @@ static pj_status_t restore_audio(void)
         pj_status_t st = pjsua_conf_connect(0, g.null_slot);
         if (st != PJ_SUCCESS) status = st;
     }
-    if (g.call != PJSUA_INVALID_ID) on_call_media_state(g.call);
+    pjsua_call_id call = primary_call();
+    if (call != PJSUA_INVALID_ID) on_call_media_state(call);
     return status;
 }
 
@@ -660,6 +679,27 @@ static OSStatus ca_property_listener(AudioObjectID object, UInt32 count,
     return noErr;
 }
 
+/* A monitor waking up can change the inventory without changing either
+ * live endpoint. PJMEDIA permits refreshing with open streams. Retain the
+ * stream only if both indices AND their underlying HAL IDs still match. */
+static pj_bool_t ca_route_unchanged(void)
+{
+    int cap, play;
+    pjmedia_aud_dev_info info[64];
+    unsigned count = PJ_ARRAY_SIZE(info);
+    pj_bool_t fallback = PJ_FALSE;
+    if (g.fallback || g.recoveries || !pjsua_snd_is_active() ||
+        pjsua_get_snd_dev(&cap, &play) != PJ_SUCCESS || cap < 0 || play < 0)
+        return PJ_FALSE;
+    AudioDeviceID mic = jio_ca_device_id(cap), speaker = jio_ca_device_id(play);
+    if (!mic || !speaker || pjmedia_aud_dev_refresh() != PJ_SUCCESS ||
+        pjsua_enum_aud_devs(info, &count) != PJ_SUCCESS)
+        return PJ_FALSE;
+    return resolve_device(info, count, g.input_name, PJ_TRUE, &fallback) == cap &&
+           resolve_device(info, count, g.output_name, PJ_FALSE, &fallback) == play &&
+           !fallback && jio_ca_device_id(cap) == mic && jio_ca_device_id(play) == speaker;
+}
+
 static void ca_poll(void *data)
 {
     unsigned flags = atomic_exchange(&ca_changes, 0);
@@ -668,8 +708,10 @@ static void ca_poll(void *data)
         if ((flags & LIST_CHANGED) || g.fallback || (audio_needed() && !pjsua_snd_is_active()) ||
             ((flags & INPUT_CHANGED) && !g.input_name[0]) ||
             ((flags & OUTPUT_CHANGED) && !g.output_name[0])) {
-            pj_status_t status = restore_audio();
-            if (status != PJ_SUCCESS) { emit_audio_error("route change", status); retry_bridge(); }
+            if (!ca_route_unchanged()) {
+                pj_status_t status = restore_audio();
+                if (status != PJ_SUCCESS) { emit_audio_error("route change", status); retry_bridge(); }
+            }
         }
         jb_init(&b);
         jb_str(&b, "event", "devicesChanged", -1);
@@ -726,7 +768,7 @@ static void meter_tick(void *user_data)
 {
     uintptr_t gen = (uintptr_t)user_data;
     unsigned tx = 0, rx = 0;
-    jb b;
+    pj_bool_t changed;
     state_lock();
     if (!g.meter_on || gen != g.meter_gen) {
         state_unlock();
@@ -734,11 +776,22 @@ static void meter_tick(void *user_data)
     }
     state_unlock();
     pjsua_conf_get_signal_level(0, &tx, &rx);
-    jb_init(&b);
-    jb_str(&b, "event", "level", -1);
-    jb_int(&b, "mic", (long)rx);
-    jb_int(&b, "speaker", (long)tx);
-    emit(&b);
+    state_lock();
+    if (!g.meter_on || gen != g.meter_gen) {
+        state_unlock();
+        return;
+    }
+    changed = !g.meter_sampled || g.meter_rx != rx || g.meter_tx != tx;
+    g.meter_rx = rx;
+    g.meter_tx = tx;
+    g.meter_sampled = PJ_TRUE;
+    state_unlock();
+    if (changed) {
+        char line[96];
+        int n = snprintf(line, sizeof(line),
+                         "{\"event\":\"level\",\"mic\":%u,\"speaker\":%u}\n", rx, tx);
+        if (n > 0 && (size_t)n < sizeof(line)) emit_line(line, (size_t)n);
+    }
     pjsua_schedule_timer2(&meter_tick, (void *)gen, 80);
 }
 
@@ -858,7 +911,9 @@ static void emit_call(pjsua_call_id call_id, const pjsua_call_info *ci)
 
 static void set_muted(pj_bool_t muted)
 {
+    state_lock();
     g.muted = muted;
+    state_unlock();
     pjsua_conf_adjust_rx_level(0, muted ? 0.0f : 1.0f);
 }
 
@@ -1167,7 +1222,7 @@ static void on_call_media_state(pjsua_call_id call_id)
         return;
 
     status = audio_status(&ci, &slot, &med_idx);
-    if (call_id == g.call && (ci.role == PJSIP_ROLE_UAC || ci.state >= PJSIP_INV_STATE_CONNECTING) &&
+    if (call_id == primary_call() && (ci.role == PJSIP_ROLE_UAC || ci.state >= PJSIP_INV_STATE_CONNECTING) &&
         (status == PJSUA_CALL_MEDIA_ACTIVE ||
          status == PJSUA_CALL_MEDIA_REMOTE_HOLD) && slot != PJSUA_INVALID_ID)
     {
@@ -1571,7 +1626,8 @@ static void cmd_audio_status(int id)
     pjsua_call_info ci;
     pjsua_conf_port_id slot = PJSUA_INVALID_ID;
     jb b;
-    if (g.call != PJSUA_INVALID_ID && pjsua_call_get_info(g.call, &ci) == PJ_SUCCESS)
+    pjsua_call_id call = primary_call();
+    if (call != PJSUA_INVALID_ID && pjsua_call_get_info(call, &ci) == PJ_SUCCESS)
         audio_status(&ci, &slot, NULL);
     reply_begin(&b, id, PJ_TRUE);
     jb_bool(&b, "speaker", feeds(slot, 0));
@@ -1601,17 +1657,21 @@ static void cmd_set_devices(int id, pj_json_elem *a)
 static void cmd_meter(int id, pj_json_elem *a)
 {
     pj_bool_t on = jbool(a, "on", PJ_FALSE);
-    if (on && !g.meter_on && g.null_slot != PJSUA_INVALID_ID) {
+    state_lock();
+    pj_bool_t running = g.meter_on;
+    state_unlock();
+    if (on && !running && g.null_slot != PJSUA_INVALID_ID) {
         uintptr_t gen;
         pj_status_t status = ensure_audio();
         if (status == PJ_SUCCESS) status = pjsua_conf_connect(0, g.null_slot);
         if (status != PJ_SUCCESS) { reply_status(id, "microphone", status); return; }
         state_lock();
         g.meter_on = PJ_TRUE;
+        g.meter_sampled = PJ_FALSE;
         gen = ++g.meter_gen;
         state_unlock();
         pjsua_schedule_timer2(&meter_tick, (void *)gen, 80);
-    } else if (!on && g.meter_on) {
+    } else if (!on && running) {
         state_lock();
         g.meter_on = PJ_FALSE;
         g.meter_gen++;
@@ -1667,7 +1727,7 @@ static void detach_audio(pjsua_call_id cid)
     }
 }
 
-static void swap_call_slots(void)
+static pj_bool_t swap_call_slots(pjsua_call_id primary, pjsua_call_id secondary, pj_bool_t waiting)
 {
     pjsua_call_id tmp_id;
     char tmp_num[sizeof(g.remote_number)];
@@ -1675,6 +1735,10 @@ static void swap_call_slots(void)
     pj_bool_t tmp_else;
 
     state_lock();
+    if (g.call != primary || g.second_call != secondary) {
+        state_unlock();
+        return PJ_FALSE;
+    }
     tmp_id = g.call;
     g.call = g.second_call;
     g.second_call = tmp_id;
@@ -1691,8 +1755,9 @@ static void swap_call_slots(void)
     g.answered_elsewhere = g.second_elsewhere;
     g.second_elsewhere = tmp_else;
 
-    g.second_waiting = PJ_FALSE;
+    g.second_waiting = waiting;
     state_unlock();
+    return PJ_TRUE;
 }
 
 /* Returns PJ_TRUE when the engine should shut down. */
@@ -1752,7 +1817,11 @@ static pj_bool_t handle_command(char *line, unsigned len)
                     goto done;
                 }
                 waiting_beep_stop();
-                swap_call_slots();
+                if (!swap_call_slots(prev_primary, cid, PJ_FALSE)) {
+                    if (primary_call() == prev_primary) pjsua_call_reinvite(prev_primary, PJSUA_CALL_UNHOLD, NULL);
+                    reply_error(id, "call changed during answer");
+                    goto done;
+                }
                 detach_audio(prev_primary);
             } else {
                 ring_stop();
@@ -1760,14 +1829,12 @@ static pj_bool_t handle_command(char *line, unsigned len)
             audio_call_setting(&opt);
             status = pjsua_call_answer2(cid, &opt, 200, NULL, NULL);
             if (status != PJ_SUCCESS) {
-                if (answering_waiting && g.call == cid && g.second_call == prev_primary) {
-                    swap_call_slots();
-                    g.second_waiting = PJ_TRUE;
+                if (answering_waiting && swap_call_slots(cid, prev_primary, PJ_TRUE)) {
                     pjsua_call_reinvite(prev_primary, PJSUA_CALL_UNHOLD, NULL);
                     on_call_media_state(prev_primary);
                     on_call_media_state(cid);
                     waiting_beep_start();
-                } else if (g.call == cid) ring_start();
+                } else if (primary_call() == cid) ring_start();
                 reply_status(id, "answer", status);
             }
             else reply_simple(id);
@@ -1788,12 +1855,15 @@ static pj_bool_t handle_command(char *line, unsigned len)
                 reply_status(id, "hold", status);
                 goto done;
             }
-            swap_call_slots();
+            if (!swap_call_slots(cur_primary, cur_second, PJ_FALSE)) {
+                if (primary_call() == cur_primary) pjsua_call_reinvite(cur_primary, PJSUA_CALL_UNHOLD, NULL);
+                reply_error(id, "call changed during swap");
+                goto done;
+            }
             detach_audio(cur_primary);
             status = pjsua_call_reinvite(cur_second, PJSUA_CALL_UNHOLD, NULL);
             if (status != PJ_SUCCESS) {
-                if (g.call == cur_second && g.second_call == cur_primary) {
-                    swap_call_slots();
+                if (swap_call_slots(cur_second, cur_primary, PJ_FALSE)) {
                     pjsua_call_reinvite(cur_primary, PJSUA_CALL_UNHOLD, NULL);
                     on_call_media_state(cur_primary);
                     on_call_media_state(cur_second);
@@ -2054,7 +2124,9 @@ int main(int argc, char **argv)
         if (quit) break;
     }
 
+    state_lock();
     g.meter_on = PJ_FALSE;
+    state_unlock();
 #ifdef __APPLE__
     pj_sem_destroy(cmd.done);
     ca_listen_stop();
