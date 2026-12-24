@@ -3,6 +3,24 @@ namespace jio
 const DIAL_LABELS: [str; 12] = ["1","2","3","4","5","6","7","8","9","*","0","#"]
 const DIAL_LETTERS: [str; 12] = ["","ABC","DEF","GHI","JKL","MNO","PQRS","TUV","WXYZ","","+",""]
 
+// T3 Code One Line, dark appearance.
+const CANVAS: u32 = 0x000000
+const SURFACE: u32 = 0x111111
+const BORDER: u32 = 0x191919
+const TEXT: u32 = 0xf5f5f5
+const SECONDARY: u32 = 0xa3a3a3
+const ACCENT: u32 = 0x346bf1
+const DETAIL: u32 = 0x51a2ff
+const DANGER: u32 = 0x301214
+
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, pt: f32, color: u32) {
+    v.icon(key, name, ui.Size { w: pt, h: pt }, ui.IconSpec { tint: .Color { color: ink(color) } })
+}
+
+fn rule(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(BORDER)) }) })
+}
+
 fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
 fn text_style(size: f32, color: u32, face: u8) -> ui.Style {
@@ -11,29 +29,34 @@ fn text_style(size: f32, color: u32, face: u8) -> ui.Style {
 
 fn action(mut v: ui.View<Msg>, key: str, label: str, bg: u32, move msg: Msg) {
     let color = ink(bg)
-    let fg = if bg == 0x66e0b1 { 0x0e2521u32 } else { 0xf2f5f8u32 }
+    let fg = if bg == DANGER { 0xff6467u32 } else if bg == SURFACE { TEXT } else { 0xffffffu32 }
     let style = v.style(ui.Style {
-        radius: 11.0
+        radius: 7.0
         bg: .Some(color)
         hover_bg: .Some(ui.Color.over_srgb(color, ink(0xffffff), 0.12))
         color: .Some(ink(fg))
-        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
     })
-    v.row(key, ui.Box { style, h: .Fixed(46.0), align: .Center, justify: .Center }) { mut v =>
+    v.row(key, ui.Box { style, h: .Fixed(46.0), gap: 7.0, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
+        if key == "call" || key == "accept" { symbol(mut v, "phone", "phone.fill", 15.0, fg) }
+        if key == "end" || key == "reject" { symbol(mut v, "hangup", "phone.down.fill", 17.0, fg) }
         v.text("label", label, style)
     }
 }
 
 fn dialpad(mut v: ui.View<Msg>) {
-    let key = v.style(ui.Style { bg: .Some(ink(0x282e37)), hover_bg: .Some(ink(0x394251)), radius: 30.0 })
-    let digit = v.style(text_style(23.0, 0xf6f7fa, ui.FACE_MEDIUM))
-    let small = v.style(text_style(10.0, 0xadb8c8, ui.FACE_SEMIBOLD))
+    let key = v.style(ui.Style {
+        bg: .Some(ink(SURFACE)), hover_bg: .Some(ink(0x1e1e1e)), pressed_bg: .Some(ink(0x121b34))
+        border: .Some(ink(BORDER)), border_w: 1.0, pressed_border: .Some(ink(ACCENT)), radius: 7.0
+    })
+    let digit = v.style(text_style(22.0, TEXT, ui.FACE_MEDIUM))
+    let small = v.style(text_style(10.0, SECONDARY, ui.FACE_SEMIBOLD))
     for row in 0..4u64 {
-        v.row_ix(row, ui.Box { gap: 14.0, justify: .Center }) { mut v =>
+        v.row_ix(row, ui.Box { gap: 10.0, justify: .Center }) { mut v =>
             for col in 0..3u64 {
                 let i = row*3+col
-                v.col_ix(col, ui.Box { style: key, w: .Fixed(84.0), h: .Fixed(60.0), align: .Center, justify: .Center }) { mut v =>
+                v.col_ix(col, ui.Box { style: key, w: .Fixed(100.0), h: .Fixed(60.0), align: .Center, justify: .Center }) { mut v =>
                     v.on_click(.Digit(DIAL_LABELS[i].clone()))
                     v.text("key", DIAL_LABELS[i], digit)
                     if !DIAL_LETTERS[i].is_empty() { v.text("letters", DIAL_LETTERS[i], small) }
@@ -52,8 +75,8 @@ fn duration(sec: u64) -> str {
 fn incoming(mut v: ui.View<Msg>, slot: phone.Slot) {
     v.text("caller", if slot.number.is_empty() { "Unknown caller" } else { slot.number }, v.style(text_style(20.0, 0xffffff, ui.FACE_MEDIUM)))
     v.row("answer", ui.Box { gap: 10.0 }) { mut v =>
-        action(mut v, "reject", "Decline", 0xc84451, .End(slot.id))
-        action(mut v, "accept", "Answer", 0x66e0b1, .Answer(slot.id))
+        action(mut v, "reject", "Decline", DANGER, .End(slot.id))
+        action(mut v, "accept", "Answer", ACCENT, .Answer(slot.id))
     }
 }
 
@@ -62,11 +85,11 @@ fn draw(_id: u8, s: phone.State, mut v: ui.View<Msg>) {
 }
 
 fn draw_window(s: phone.State, mut v: ui.View<Msg>) {
-    let base = v.style(ui.Style { bg: .Some(ink(0x14181f)) })
-    let rail = v.style(ui.Style { bg: .Some(ink(0x1d222b)), pad: ui.Insets { left: 22.0, right: 22.0, top: 38.0, bottom: 22.0, specified: true } })
-    let title = v.style(text_style(22.0, 0xf6f7fa, ui.FACE_SEMIBOLD))
-    let muted = v.style(text_style(13.0, 0xa8b5c5, ui.FACE_MEDIUM))
-    let bright = v.style(text_style(15.0, 0xe9edf4, ui.FACE_MEDIUM))
+    let base = v.style(ui.Style { bg: .Some(ink(CANVAS)) })
+    let rail = v.style(ui.Style { bg: .Some(ink(CANVAS)), pad: ui.Insets { left: 22.0, right: 22.0, top: 38.0, bottom: 22.0, specified: true } })
+    let title = v.style(text_style(18.0, TEXT, ui.FACE_SEMIBOLD))
+    let muted = v.style(text_style(13.0, SECONDARY, ui.FACE_MEDIUM))
+    let bright = v.style(text_style(14.0, TEXT, ui.FACE_MEDIUM))
     let online = s.line.status == .Online && !s.deferred
     if s.front.phase == .Idle || s.front.phase == .Active {
         for key in DIAL_LABELS {
@@ -74,70 +97,84 @@ fn draw_window(s: phone.State, mut v: ui.View<Msg>) {
         }
         if s.front.phase == .Idle { v.key(.Backspace, ui.Mods {}, .Backspace) }
     }
-    let green = v.style(text_style(13.0, 0x66e0b1, ui.FACE_MEDIUM))
-    let info = v.style(text_style(13.0, 0xf0bc77, ui.FACE_MEDIUM))
+    let detail = v.style(text_style(13.0, DETAIL, ui.FACE_MEDIUM))
+    let info = v.style(text_style(13.0, 0xffb900, ui.FACE_MEDIUM))
     v.row("window", ui.Box { style: base, h: .Fill }) { mut v =>
         v.col("sidebar", ui.Box { style: rail, w: .Fixed(272.0), h: .Fill, gap: 10.0 }) { mut v =>
-            v.row("header", ui.Box { align: .Center }) { mut v =>
+            v.row("header", ui.Box { align: .Center, h: .Fixed(30.0), gap: 6.0 }) { mut v =>
                 v.text("title", "JioJoin", title)
                 v.space()
-                v.text("status", if online { "Connected" } else if s.line.status == .Offline { "Simulation" } else if s.line.status == .Backoff || s.deferred { "Offline" } else { "Connecting" }, if online { green } else { muted })
+                v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { radius: 3.0, bg: .Some(ink(if online { 0x30c887 } else { SECONDARY })) }) })
+                v.text("status", if online { "Connected" } else if s.line.status == .Offline { "Simulation" } else if s.line.status == .Backoff || s.deferred { "Offline" } else { "Connecting" }, muted)
             }
             if !s.notice.is_empty() { v.text("notice", s.notice, info) }
-            if s.line.status == .Backoff { v.button("retry", "Reconnect", .Retry) }
-            v.spacer("gap", .Fill, .Fixed(9.0))
-            v.text("history", "Recent calls", bright)
-            v.scroll("calls", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
-                v.col_rev("calls_list", s.recent_rev, ui.Box { gap: 4.0 }) { mut v =>
+            let option = v.style(ui.Style {
+                color: .Some(ink(TEXT)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                bg: .Some(ink(SURFACE)), hover_bg: .Some(ink(0x1e1e1e)), radius: 5.0
+            })
+            if s.line.status == .Backoff { v.button_box("retry", "Reconnect", .Fill, .Fixed(30.0), option, .Retry) }
+            rule(mut v, "top")
+            v.row("history", ui.Box { align: .Center, gap: 7.0, h: .Fixed(24.0) }) { mut v =>
+                symbol(mut v, "clock", "clock", 14.0, SECONDARY)
+                v.text("label", "Recent calls", muted)
+            }
+            v.scroll("calls", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                v.col_rev("calls_list", s.recent_rev, ui.Box { gap: 2.0 }) { mut v =>
                     let count = s.prefs.recent.len()
                     if count == 0 { v.text("none", "No calls yet", muted) }
-                    let row = v.style(ui.Style {
-                        color: .Some(ink(0xe9edf4)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
-                        bg: .Some(ink(0x1d222b)), hover_bg: .Some(ink(0x303947)), radius: 7.0
-                    })
+                    let row = v.style(ui.Style { bg: .Some(ink(CANVAS)), hover_bg: .Some(ink(0x131313)), radius: 5.0 })
                     for i in 0..count {
                         let idx = count - 1 - i
                         let r = s.prefs.recent[idx]
-                        let direction = if r.incoming { "↙" } else { "↗" }
-                        let name = if r.number.is_empty() { "Unknown" } else { r.number }
-                        v.button_box("recent$idx", "$direction   $name    ${duration(r.seconds)}", .Fill, .Fixed(36.0), row,
-                            .Recall { index: idx, revision: s.recent_rev })
+                        v.row("recent$idx", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center, style: row }) { mut v =>
+                            v.on_click(.Recall { index: idx, revision: s.recent_rev })
+                            symbol(mut v, "arrow", if r.incoming { "arrow.down.left" } else { "arrow.up.right" }, 14.0, SECONDARY)
+                            v.text_box("number", if r.number.is_empty() { "Unknown" } else { r.number }, .Fill, .Hug, bright)
+                            v.text("duration", duration(r.seconds), muted)
+                        }
                     }
                 }
             }
+            rule(mut v, "audio")
             for i in 1u8..3u8 {
                 let name = if i == 1 { s.prefs.input } else { s.prefs.output }
-                v.text(if i == 1 { "label1" } else { "label2" }, if i == 1 { "Microphone" } else { "Output" }, muted)
-                v.row(if i == 1 { "pick1" } else { "pick2" }, ui.Box { align: .Center }) { mut v =>
+                v.row(if i == 1 { "pick1" } else { "pick2" }, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0 }) { mut v =>
                     v.on_click(.Picker(i))
-                    v.text("value", if name.is_empty() { "System Default" } else { name }, bright)
-                    v.space()
-                    v.text("open", if s.picker == i { "Close" } else { "Change" }, green)
+                    symbol(mut v, "device", if i == 1 { "mic" } else { "speaker.wave.2" }, 16.0, SECONDARY)
+                    v.col("selection", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("label", if i == 1 { "Microphone" } else { "Output" }, muted)
+                        v.text_box("value", if name.is_empty() { "System Default" } else { name }, .Fill, .Hug, bright)
+                    }
+                    symbol(mut v, "open", if s.picker == i { "chevron.up" } else { "chevron.up.chevron.down" }, 12.0, SECONDARY)
                 }
                 if s.picker == i {
-                    v.scroll("options", ui.Box { h: .Fixed(130.0), gap: 6.0 }) { mut v =>
-                        v.button("default", "System Default", .Select(""))
+                    v.scroll("options", ui.Box { h: .Fixed(126.0), gap: 4.0 }) { mut v =>
+                        v.button_box("default", "System Default", .Fill, .Fixed(30.0), option, .Select(""))
                         for d in s.devices {
-                            if (i == 1 && d.input) || (i == 2 && d.output) { v.button(d.name, d.name, .Select(d.name.clone())) }
+                            if (i == 1 && d.input) || (i == 2 && d.output) { v.button_box(d.name, d.name, .Fill, .Fixed(30.0), option, .Select(d.name.clone())) }
                         }
                     }
                 }
             }
         }
+        v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BORDER)) }) })
         v.col("body", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.col("phone", ui.Box { w: .Fixed(320.0), gap: if s.front.phase == .Active { 10.0 } else { 14.0 } }) { mut v =>
                 if s.back.phase == .Ringing {
-                    v.text("waiting", "Call waiting", green)
+                    v.text("waiting", "Call waiting", detail)
                     incoming(mut v, s.back)
                 }
                 if s.front.phase == .Idle {
-                    v.row("entry", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        v.field("dial", "Phone number", s.input, ui.FieldSpec { h: .Fixed(48.0), font: .Some(ui.Font.sized(21.0, ui.FACE_MEDIUM)) }, |move text| Msg.Edit(move text))
-                        v.text("erase", "Delete", muted)
-                        v.on_click(.Backspace)
+                    let entry = v.style(ui.Style { bg: .Some(ink(0x1e1e1e)), radius: 7.0, color: .Some(ink(TEXT)) })
+                    v.row("entry", ui.Box { gap: 4.0, align: .Center, style: entry }) { mut v =>
+                        v.field("dial", "Phone number", s.input, ui.FieldSpec { style: entry, h: .Fixed(48.0), font: .Some(ui.Font.sized(20.0, ui.FACE_MEDIUM)) }, |move text| Msg.Edit(move text))
+                        v.row("erase", ui.Box { w: .Fixed(42.0), h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.Backspace)
+                            symbol(mut v, "backspace", "delete.left", 18.0, if s.input.is_empty() { 0x818181 } else { TEXT })
+                        }
                     }
                 } else if s.front.phase == .Ringing && s.front.incoming {
-                    v.text("incoming", "Incoming call", green)
+                    v.text("incoming", "Incoming call", detail)
                     incoming(mut v, s.front)
                 } else {
                     let label = if s.front.remote_held { "On hold by caller" } else {
@@ -151,28 +188,28 @@ fn draw_window(s: phone.State, mut v: ui.View<Msg>) {
                     v.row("current", ui.Box { align: .Center }) { mut v =>
                         v.text("number", if s.front.number.is_empty() { "Unknown caller" } else { s.front.number }, title)
                         v.space()
-                        v.text("timer", label, green)
+                        v.text("timer", label, detail)
                     }
                     if s.back.phase == .Held {
                         v.text("other", "On hold   ${s.back.number}", muted)
                     }
                     if s.metering {
-                        v.rect("level", ui.Box { w: .Fixed(1.0 + s.level.to_f32()), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(ink(0x66e0b1)) }) })
+                        v.rect("level", ui.Box { w: .Fixed(1.0 + s.level.to_f32()), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(ink(ACCENT)) }) })
                     }
                     if s.front.phase == .Active || s.front.phase == .Held {
                         v.row("controls", ui.Box { gap: 10.0 }) { mut v =>
-                            action(mut v, "mute", if s.muted { "Unmute" } else { "Mute" }, if s.muted { 0x7f4b27 } else { 0x303947 }, .Mute)
-                            action(mut v, "hold", if s.front.phase == .Held { "Resume" } else { "Hold" }, 0x303947, .Hold)
-                            if phone.controls(s, .Swap) { action(mut v, "swap", "Swap", 0x303947, .Swap) }
+                            action(mut v, "mute", if s.muted { "Unmute" } else { "Mute" }, if s.muted { 0x312108 } else { SURFACE }, .Mute)
+                            action(mut v, "hold", if s.front.phase == .Held { "Resume" } else { "Hold" }, SURFACE, .Hold)
+                            if phone.controls(s, .Swap) { action(mut v, "swap", "Swap", SURFACE, .Swap) }
                         }
                     }
-                    action(mut v, "end", "End call", 0xc84451, .End(s.front.id))
+                    action(mut v, "end", "End call", DANGER, .End(s.front.id))
                 }
                 if s.back.phase != .Ringing && (s.front.phase == .Idle || s.front.phase == .Active) {
                     v.col_rev("pad", 1, ui.Box { gap: 11.0 }) { mut v => dialpad(mut v) }
                 }
                 if s.front.phase == .Idle {
-                    action(mut v, "call", if s.pending_dial { "Calling…" } else { "Call" }, if online { 0x66e0b1 } else { 0x353c47 }, .Call)
+                    action(mut v, "call", if s.pending_dial { "Calling…" } else { "Call" }, if online && !s.pending_dial { ACCENT } else { 0x1e1e1e }, .Call)
                 }
             }
         }

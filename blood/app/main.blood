@@ -178,6 +178,12 @@ fn run() -> u8 needs { std.os.Libc, ui.WindowHost, std.sys.Process, std.sys.Cloc
 pub fn main() -> u8 {
     provide { std.os.Libc, std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
         if std.sys.Env.arg(0) == .Some("--simulate") { return preview() }
+        // Check a staged upgrade before stopping the registered client.
+        // Never start the engine or print the identifier in this mode.
+        if std.sys.Env.arg(0) == .Some("--check-sign-in") {
+            if phone.valid_id(credential()) { return 0 }
+            return 6
+        }
         if std.sys.Env.arg(0) == .Some("--import") {
             let b = std.bytes.Bytes.new()
             while (std.sys.Stdio.read_in(mut b) ?? 0) > 0 { if b.len() > 32 { return 5 } }

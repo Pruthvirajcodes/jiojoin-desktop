@@ -2,6 +2,8 @@
 
 A Metal phone for Apple silicon running macOS 15 or later. Blood owns the window, call state, device selection, gateway discovery, Keychain access and local history. The same native engine as Desktop handles SIP, media and CoreAudio.
 
+<img src="../docs/screenshots/blood-dialpad.png" width="48%" alt="Dialpad in simulation mode"> <img src="../docs/screenshots/blood-waiting.png" width="48%" alt="Second call waiting in simulation mode">
+
 ## Use an existing Desktop sign-in
 
 1. Download the Desktop DMG and Blood ZIP from the **same** [release](https://github.com/Pruthvirajcodes/jiojoin-desktop/releases). Drag both apps into Applications. Leave Blood closed.
@@ -9,6 +11,8 @@ A Metal phone for Apple silicon running macOS 15 or later. Blood owns the window
 3. Disable Desktop’s launch at login and quit it with Command-Q. Open JioJoin Blood. Wait for **Connected** before calling. Add Blood to Login Items in System Settings if desired.
 
 Desktop verifies the release executable’s SHA-256 digest and sends the existing device identifier over a private pipe. Blood stores it in Keychain. No additional pairing slot is needed. Signing out with slot removal in Desktop revokes that shared identity. Blood has no OTP screen. Run one client at a time.
+
+A macOS update or new ad-hoc build may prompt for Keychain access again. Run `"/Applications/JioJoin Blood.app/Contents/MacOS/JioJoin" --check-sign-in` to check the saved identifier before quitting the old client. Exit 0 means it is readable. This check never opens a line.
 
 The first run imports Desktop’s audio preferences. The last 100 calls and device choices live in `~/Library/Application Support/JioJoin Blood/state.json`. Treat that file as private. Selecting a recent call fills the field. Only **Call** starts dialing. The gateway must be reachable over local IPv4 and match the pinned public key. Router firmware with a different key may be unsupported.
 
