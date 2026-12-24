@@ -11,7 +11,7 @@ if [[ ! -x "$ENGINE_BIN" ]]; then
   exit 1
 fi
 
-swift build --package-path "$ROOT" -c release -j 2
+swift build --package-path "$ROOT" -c release -j "${JOBS:-1}"
 BIN="$ROOT/.build/release/JioJoinMac"
 
 rm -rf "$APP"
@@ -25,6 +25,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleIconFile</key>
+  <string>JioJoin</string>
   <key>CFBundleName</key>
   <string>JioJoin</string>
   <key>CFBundleDisplayName</key>
@@ -56,5 +58,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP"
+bash "$REPO/scripts/mac-icon.sh" "$APP"
+codesign --force --sign - "$APP/Contents/Resources/engine/jiojoin-engine"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 echo "Built $APP ($(du -sh "$APP" | awk '{print $1}'))"

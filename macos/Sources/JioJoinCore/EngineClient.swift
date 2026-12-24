@@ -104,7 +104,7 @@ public final class EngineProtocol: @unchecked Sendable {
     private let lock = NSLock()
     private var nextId = 1
     private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
-    private var buffer = ""
+    private var buffer = Data()
     private var closed = false
 
     private let writeLine: @Sendable (String) -> Void
@@ -119,12 +119,16 @@ public final class EngineProtocol: @unchecked Sendable {
     }
 
     public func receive(_ chunk: String) {
+        receive(Data(chunk.utf8))
+    }
+
+    public func receive(_ chunk: Data) {
         var lines: [String] = []
         lock.lock()
         buffer.append(chunk)
-        while let range = buffer.range(of: "\n") {
-            let line = String(buffer[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            buffer.removeSubrange(..<range.upperBound)
+        while let end = buffer.firstIndex(of: 10) {
+            let line = String(decoding: buffer[..<end], as: UTF8.self)
+            buffer.removeSubrange(...end)
             if !line.isEmpty { lines.append(line) }
         }
         lock.unlock()
@@ -159,6 +163,11 @@ public final class EngineProtocol: @unchecked Sendable {
             if isClosed {
                 continuation.resume(throwing: EngineError.notRunning)
                 return
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in
+                guard let self else { return }
+                let pending = self.lock.withLock { self.pending.removeValue(forKey: id) }
+                pending?.resume(throwing: EngineError.timeout(cmd))
             }
             writeLine(line + "\n")
         }
@@ -338,15 +347,14 @@ public final class EngineProcessManager: @unchecked Sendable {
         proc.executableURL = url
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        proc.standardError = FileHandle.nullDevice
 
         let protocolCodec = EngineProtocol(
             writeLine: { line in
                 if let data = line.data(using: .utf8) {
-                    inPipe.fileHandleForWriting.write(data)
+                    try? inPipe.fileHandleForWriting.write(contentsOf: data)
                 }
             },
             onEvent: onEvent
@@ -358,9 +366,7 @@ public final class EngineProcessManager: @unchecked Sendable {
                 handle.readabilityHandler = nil
                 return
             }
-            if let text = String(data: data, encoding: .utf8) {
-                protocolCodec.receive(text)
-            }
+            protocolCodec.receive(data)
         }
 
         let exitCallback = onExit

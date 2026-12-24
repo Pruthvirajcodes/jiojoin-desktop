@@ -39,19 +39,20 @@ public enum KeychainVault {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard updated == errSecItemNotFound else { return updated == errSecSuccess }
         var item = query
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 
-    /// Generates a locally-administered unicast 48-bit MAC formatted as 12 lowercase hex chars.
+    /// Generates a locally-administered unicast 48-bit MAC in the same form as Desktop.
     public static func randomLocallyAdministeredMac() -> String {
         var bytes = [UInt8](repeating: 0, count: 6)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         bytes[0] = (bytes[0] & 0xFE) | 0x02
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        return bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
     }
 }
 

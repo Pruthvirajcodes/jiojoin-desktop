@@ -24,6 +24,8 @@ final class JioJoinCoreTests: XCTestCase {
             <parm name="P-CSCF_Port" value="5061"/>
             <parm name="Private_user_identity" value="user@ims.mnc874.mcc405.3gppnetwork.org"/>
             <parm name="Public_user_identity" value="sip:+912235001234@ims.mnc874.mcc405.3gppnetwork.org"/>
+            <parm name="realm" value="ims.example.test"/>
+            <parm name="uuid_value" value="00000000-0000-0000-0000-000000000001"/>
             <parm name="UserPwd" value="secret-pass"/>
             <parm name="Home_network_domain_name" value="ims.mnc874.mcc405.3gppnetwork.org"/>
           </characteristic>
@@ -36,18 +38,26 @@ final class JioJoinCoreTests: XCTestCase {
         }
         XCTAssertEqual(cfg.sipServer, "192.168.31.1")
         XCTAssertEqual(cfg.sipPort, 5061)
+        XCTAssertEqual(cfg.realm, "ims.example.test")
+        XCTAssertEqual(cfg.instanceId, "00000000-0000-0000-0000-000000000001")
+        let stock = xml.replacingOccurrences(of: "P-CSCF_Port", with: "unused")
+            .replacingOccurrences(of: "P-CSCF_Address", with: "address")
+            .replacingOccurrences(of: "192.168.31.1", with: "gateway:5068")
+        XCTAssertEqual(RouterParser.parseProvisioningXML(stock)?.sipPort, 5068)
+        XCTAssertNil(RouterParser.parseProvisioningXML(xml.replacingOccurrences(of: "uuid_value", with: "missing")))
         XCTAssertEqual(cfg.displayNumber, "+912235001234")
         XCTAssertEqual(cfg.homeDomain, "ims.mnc874.mcc405.3gppnetwork.org")
     }
 
     func testProvisioningPathIncludesOpTypeRemoveAndAdd() {
         let removePath = RouterParser.buildProvisioningPath(deviceId: "AA:BB:CC:DD:EE:FF", opType: "remove")
-        XCTAssertTrue(removePath.contains("client_id=aabbccddeeff"))
+        XCTAssertTrue(removePath.contains("mac_address=AA%3ABB%3ACC%3ADD%3AEE%3AFF"))
         XCTAssertTrue(removePath.contains("op_type=remove"))
-
-        let addPath = RouterParser.buildProvisioningPath(deviceId: "aabbccddeeff", otp: "123456", opType: "add")
-        XCTAssertTrue(addPath.contains("OTP=123456"))
-        XCTAssertTrue(addPath.contains("op_type=add"))
+        let id = "02:00:00:00:00:01"
+        XCTAssertFalse(RouterParser.buildProvisioningPath(deviceId: id).contains("op_type"))
+        XCTAssertTrue(RouterParser.buildProvisioningPath(deviceId: id, opType: "add").contains("op_type=add"))
+        XCTAssertEqual(RouterParser.buildProvisioningPath(deviceId: id, otp: "123456"), "/?OTP=123456")
+        XCTAssertTrue(RouterParser.buildProvisioningPath(deviceId: id, otp: "1234&op_type=add").isEmpty)
     }
 
     func testPrivateHostGuardRejectsPublicIPs() {
@@ -58,6 +68,8 @@ final class JioJoinCoreTests: XCTestCase {
         XCTAssertFalse(RouterParser.isPrivateIPv4OrLoopback("8.8.8.8"))
         XCTAssertFalse(RouterParser.isPrivateIPv4OrLoopback("172.32.0.1"))
         XCTAssertFalse(RouterParser.isPrivateIPv4OrLoopback("example.com"))
+        XCTAssertFalse(RouterParser.isPrivateIPv4OrLoopback("10.0.0.1.example"))
+        XCTAssertFalse(RouterParser.isPrivateIPv4OrLoopback("10.0.0.1@outside.example"))
     }
 
     func testPort7443ParsersAndPiiExclusion() throws {
@@ -133,8 +145,7 @@ final class JioJoinCoreTests: XCTestCase {
         )
 
         async let replyTask = proto.request("devices")
-        // Give the request a moment to write its line
-        try await Task.sleep(nanoseconds: 20_000_000)
+        for _ in 0..<100 where sentLines.snapshot().isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
 
         proto.receive(#"{"id":1,"ok":true,"devices":[{"id":3,"name":"AirPods","inputs":1,"outputs":2,"transport":"bluetooth","sampleRate":48000}]"#)
         proto.receive("}\n")
@@ -159,6 +170,12 @@ final class JioJoinCoreTests: XCTestCase {
         }
     }
 
+    func testRouterStatusWhenExplicitlyRequested() async throws {
+        guard let ip = ProcessInfo.processInfo.environment["JIOJOIN_TEST_ROUTER"] else { return }
+        let status = await RouterHTTPClient().fetchOntStatus(routerAddress: ip, deviceId: "")
+        XCTAssertNotNil(status)
+    }
+
     func testEngineProcessManagerLiveHandshakeAndCoreAudioDevices() async throws {
         let engineURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // JioJoinCoreTests
@@ -177,7 +194,9 @@ final class JioJoinCoreTests: XCTestCase {
         try await manager.start(binaryURL: engineURL)
         let devReply = try await manager.request("devices")
         let devices = EngineProtocol.parseDevices(from: devReply)
-        XCTAssertFalse(devices.isEmpty)
+        // Hosted runners can have zero audio hardware.
+        XCTAssertNotNil(devReply["devices"] as? [[String: Any]])
+        if ProcessInfo.processInfo.environment["CI"] == nil { XCTAssertFalse(devices.isEmpty) }
         XCTAssertTrue(devices.allSatisfy { !$0.name.isEmpty })
     }
 }

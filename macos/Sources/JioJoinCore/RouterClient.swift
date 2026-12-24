@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Security
@@ -12,11 +13,9 @@ public enum RouterConstants {
 
 public enum RouterParser {
     public static func isPrivateIPv4OrLoopback(_ host: String) -> Bool {
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, parts.allSatisfy({ $0 >= 0 && $0 <= 255 }) else {
-            return host == "::1" || host == "localhost"
-        }
-        let (a, b) = (parts[0], parts[1])
+        let parts = host.components(separatedBy: ".")
+        guard parts.count == 4, parts.allSatisfy({ UInt8($0).map { String($0) } == $0 }),
+              let a = Int(parts[0]), let b = Int(parts[1]) else { return false }
         if a == 10 || a == 127 { return true }
         if a == 172 && (16...31).contains(b) { return true }
         if a == 192 && b == 168 { return true }
@@ -29,27 +28,14 @@ public enum RouterParser {
         otp: String? = nil,
         opType: String? = nil
     ) -> String {
-        let cleanId = deviceId.replacingOccurrences(of: ":", with: "").lowercased()
-        var query = [
-            "client_id=\(cleanId)",
-            "imsi=\(cleanId)",
-            "msisdn=\(cleanId)",
-            "vers=0",
-            "rcs_version=5.1B",
-            "rcs_profile=joyn_blackbird",
-            "client_vendor=Jio",
-            "client_version=1.0",
-            "terminal_vendor=Apple",
-            "terminal_model=Mac",
-            "terminal_sw_version=macOS",
-        ]
-        if let otp, !otp.isEmpty {
-            query.append("OTP=\(otp)")
+        if let otp {
+            guard otp.range(of: #"^[0-9]{4,8}$"#, options: .regularExpression) != nil else { return "" }
+            return "/?OTP=\(otp)"
         }
-        if let opType, !opType.isEmpty {
-            query.append("op_type=\(opType)")
-        }
-        return "/?\(query.joined(separator: "&"))"
+        let escaped = deviceId.replacingOccurrences(of: ":", with: "%3A")
+        let path = "/?terminal_sw_version=RCSAndrd&terminal_vendor=Desktop&terminal_model=Desktop&SMS_port=0&act_type=volatile&IMSI=&msisdn=&IMEI=&vers=0&token=&rcs_state=0&rcs_version=5.1B&rcs_profile=joyn_blackbird&client_vendor=JUIC&default_sms_app=2&default_vvm_app=0&device_type=vvm&client_version=JSEAndrd-1.0&mac_address=\(escaped)&alias=Desktop&nwk_intf=wifi"
+        if let opType, opType == "add" || opType == "remove" { return path + "&op_type=\(opType)" }
+        return path
     }
 
     public static func classifyProvisioningResponse(statusCode: Int, body: String) -> ProvisioningReply {
@@ -97,19 +83,25 @@ public enum RouterParser {
 
     public static func parseProvisioningXML(_ xml: String) -> ProvisioningConfig? {
         let params = extractParmMap(xml)
-        guard let sipServer = params["p-cscf_address"] ?? params["lbo_p-cscf_address"] ?? params["proxy_address"],
-              let privateIdentity = params["private_user_identity"],
+        guard let realm = params["realm"], !realm.isEmpty,
+              let instance = params["uuid_value"], instance.range(of: #"^[a-fA-F0-9-]{8,64}$"#, options: .regularExpression) != nil,
+              let privateIdentity = params["username"] ?? params["private_user_identity"]?.replacingOccurrences(of: #"^sips?:"# , with: "", options: .regularExpression),
               let publicIdentity = params["public_user_identity"],
-              let password = params["userpwd"],
-              let homeDomain = params["home_network_domain_name"],
-              !sipServer.isEmpty, !privateIdentity.isEmpty, !publicIdentity.isEmpty, !password.isEmpty
-        else {
-            return nil
-        }
+              publicIdentity.range(of: #"^sips?:[^@\s]+@[^@\s]+$"#, options: .regularExpression) != nil,
+              let password = params["userpwd"], !privateIdentity.isEmpty, !password.isEmpty
+        else { return nil }
 
-        let port = Int(params["p-cscf_port"] ?? params["proxy_port"] ?? "") ?? 5061
+        let homeDomain = params["home_network_domain_name"] ?? realm
+        guard homeDomain.range(of: #"^[a-zA-Z0-9.-]+$"#, options: .regularExpression) != nil else { return nil }
+        let address = params["address"] ?? params["p-cscf_address"] ?? params["proxy_address"] ?? ""
+        let parts = address.split(separator: ":")
+        let sipServer = parts.first.map(String.init) ?? ""
+        let port = Int(params["p-cscf_port"] ?? params["proxy_port"] ?? (parts.count == 2 ? String(parts[1]) : "5068")) ?? 5068
+        guard (1...65535).contains(port) else { return nil }
         let display = PhoneNumber.canonical(publicIdentity)
-        let pani = params["pani"] ?? "IEEE-802.11;i-wlan-node-id=000000000000"
+        let psap = (params["psoltid"] ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "+"))
+        guard psap.allSatisfy({ $0.isNumber }) else { return nil }
+        let pani = psap.isEmpty ? "GPON" : "GPON;PSAPId=+\(psap)"
 
         return ProvisioningConfig(
             sipServer: sipServer,
@@ -119,6 +111,8 @@ public enum RouterParser {
             password: password,
             homeDomain: homeDomain,
             displayNumber: display,
+            realm: realm,
+            instanceId: instance,
             pani: pani
         )
     }
@@ -273,7 +267,13 @@ public enum RouterParser {
 
 // MARK: - Strict Router TLS Pinning Delegate
 
-private final class RouterPinningDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+private final class RouterPinningDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
@@ -296,7 +296,12 @@ private final class RouterPinningDelegate: NSObject, URLSessionDelegate, @unchec
 
         var commonName: CFString?
         SecCertificateCopyCommonName(leaf, &commonName)
-        if let cn = commonName as String?, cn.caseInsensitiveCompare(RouterConstants.hostname) == .orderedSame {
+        // SecKey exports the RSA public key as PKCS#1. Pin the same router
+        // key used by the Blood client (whose curl uses SPKI encoding).
+        if let cn = commonName as String?, cn.caseInsensitiveCompare(RouterConstants.hostname) == .orderedSame,
+           let key = SecCertificateCopyKey(leaf),
+           let bytes = SecKeyCopyExternalRepresentation(key, nil) as Data?,
+           Data(SHA256.hash(data: bytes)).base64EncodedString() == "EwDoi1Bugs8DzskdaEd6+lChfMwJ9v3A5lNg32ltMys=" {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
@@ -328,6 +333,7 @@ public final class RouterHTTPClient: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = timeout * 2
         cfg.waitsForConnectivity = false
+        cfg.connectionProxyDictionary = [:]
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
@@ -341,7 +347,8 @@ public final class RouterHTTPClient: @unchecked Sendable {
             throw RouterClientError.nonPrivateHost(routerAddress)
         }
         let path = RouterParser.buildProvisioningPath(deviceId: deviceId, otp: otp, opType: opType)
-        guard let url = URL(string: "https://\(routerAddress):\(RouterConstants.provisioningPort)\(path)") else {
+        guard RouterParser.isPrivateIPv4OrLoopback(routerAddress), !path.isEmpty,
+              let url = URL(string: "https://\(routerAddress):\(RouterConstants.provisioningPort)\(path)") else {
             throw RouterClientError.invalidResponse
         }
         var req = URLRequest(url: url)
@@ -354,10 +361,14 @@ public final class RouterHTTPClient: @unchecked Sendable {
             throw RouterClientError.invalidResponse
         }
         let body = String(data: data, encoding: .utf8) ?? ""
+        if http.statusCode == 200, body.isEmpty, opType == "add", otp == nil,
+           http.value(forHTTPHeaderField: "Set-Cookie") != nil {
+            return .otpSent(maskedPhone: nil)
+        }
         return RouterParser.classifyProvisioningResponse(statusCode: http.statusCode, body: body)
     }
 
-    /// Submits OTP (`op_type=add`), waits 1 s for WITS-based routers to flush `Whitelist.dat`, then fetches config.
+    /// Sends only the OTP with the ephemeral session cookie, waits 1 s for WITS-based routers to flush `Whitelist.dat`, then fetches config.
     public func verifyOtpAndFetchConfig(
         routerAddress: String,
         deviceId: String,
@@ -457,7 +468,8 @@ public final class RouterHTTPClient: @unchecked Sendable {
     }
 
     private func fetch7443(routerAddress: String, path: String, deviceId: String) async -> Data? {
-        guard let url = URL(string: "https://\(routerAddress):\(RouterConstants.statusPort)\(path)") else {
+        guard RouterParser.isPrivateIPv4OrLoopback(routerAddress), !path.isEmpty,
+              let url = URL(string: "https://\(routerAddress):\(RouterConstants.statusPort)\(path)") else {
             return nil
         }
         var req = URLRequest(url: url)

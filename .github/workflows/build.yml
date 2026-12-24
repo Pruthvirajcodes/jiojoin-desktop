@@ -1,6 +1,6 @@
 # Builds and tests the app on all three desktop platforms and uploads the
 # installers as artifacts. The engine is native, so each platform builds its own.
-# A "v*" tag also publishes the three installers as a GitHub release.
+# A "v*" tag also publishes the installers as a GitHub release.
 name: build
 
 on:
@@ -42,6 +42,16 @@ jobs:
           fi
       - run: bun run typecheck
       - run: bun run test
+      - name: Test and bundle the native SwiftUI client
+        run: |
+          swift test --package-path macos -j 2
+          JOBS=2 bash macos/scripts/bundle-app.sh
+          ditto -c -k --keepParent macos/dist/JioJoin.app macos/dist/JioJoin-Swift-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jiojoin-swift-macos-arm64
+          path: macos/dist/JioJoin-Swift-macos-arm64.zip
+          if-no-files-found: error
       - run: bun run package:mac
       - uses: actions/upload-artifact@v4
         with:
@@ -167,5 +177,5 @@ jobs:
           prerelease=""
           if [[ "$TAG" == *-* ]]; then prerelease="--prerelease"; fi
           gh release create "$TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --title "JioJoin Desktop $TAG" \
-            --notes "Builds for macOS (Apple silicon, macOS 12+), Linux (x64 AppImage) and Windows (x64, untested). Not notarised or code-signed: see README for how to open them." \
+            --notes "Updated audio engine with CoreAudio device recovery and call waiting fixes. Desktop for macOS 12+ (Apple silicon), Linux x64 and Windows x64. The optional SwiftUI beta ZIP requires macOS 13+ and a separate pairing slot. Run only one client at a time. See README for installation and limitations. No Apple notarisation." \
             $prerelease

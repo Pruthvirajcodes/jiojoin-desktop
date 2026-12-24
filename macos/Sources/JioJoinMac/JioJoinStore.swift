@@ -38,6 +38,9 @@ public final class JioJoinStore: ObservableObject {
     private let historyStore = HistoryStore()
     private var engine: EngineProcessManager?
     private var incomingHUD: IncomingCallHUDController?
+    private var started = false
+    private var busy = false
+    private var generation = UUID()
     private var reconnectTask: Task<Void, Never>?
 
     public init() {
@@ -52,6 +55,8 @@ public final class JioJoinStore: ObservableObject {
     }
 
     public func bootstrap() {
+        guard !started else { return }
+        started = true
         Task {
             await contacts.refreshFromSystemContacts()
             await connect()
@@ -68,7 +73,15 @@ public final class JioJoinStore: ObservableObject {
     }
 
     public func connect() async {
+        guard !busy, call == nil, secondaryCall == nil else { return }
+        busy = true
+        defer { busy = false }
         reconnectTask?.cancel()
+        reconnectTask = nil
+        generation = UUID()
+        engine?.stop()
+        engine = nil
+        config = nil
         lineState = .discovering
         lineDetail = "Looking for your JioFiber router…"
         notice = ""
@@ -121,7 +134,9 @@ public final class JioJoinStore: ObservableObject {
     }
 
     public func requestOTP() async {
-        guard let addr = router?.address else { return }
+        guard !busy, let addr = router?.address else { return }
+        busy = true
+        defer { busy = false }
         otpError = ""
         do {
             let reply = try await routerClient.requestProvisioning(
@@ -147,9 +162,14 @@ public final class JioJoinStore: ObservableObject {
     }
 
     public func submitOTP(_ code: String) async {
-        guard let addr = router?.address else { return }
+        guard !busy, let addr = router?.address else { return }
+        busy = true
+        defer { busy = false }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard trimmed.range(of: #"^[0-9]{4,8}$"#, options: .regularExpression) != nil else {
+            otpError = "Enter the 4 to 8 digit code."
+            return
+        }
         otpError = ""
         do {
             let reply = try await routerClient.verifyOtpAndFetchConfig(
@@ -176,6 +196,10 @@ public final class JioJoinStore: ObservableObject {
     }
 
     public func signOut(releaseRouterSlot: Bool) async {
+        guard !busy, call == nil, secondaryCall == nil else { return }
+        busy = true
+        defer { busy = false }
+        generation = UUID()
         reconnectTask?.cancel()
         _ = try? await engine?.request("unregister")
         engine?.stop()
@@ -194,14 +218,24 @@ public final class JioJoinStore: ObservableObject {
         lineState = .connecting
         lineDetail = "Connecting voice line…"
 
+        let token = UUID()
+        generation = token
+        engine?.stop()
         let mgr = EngineProcessManager(
             onEvent: { [weak self] ev in
-                Task { @MainActor in self?.handleEngineEvent(ev) }
+                Task { @MainActor in
+                    guard let self, self.generation == token else { return }
+                    self.handleEngineEvent(ev)
+                }
             },
             onExit: { [weak self] _ in
                 Task { @MainActor in
-                    guard let self else { return }
-                    if self.lineState == .registered || self.lineState == .connecting {
+                    guard let self, self.generation == token else { return }
+                    self.call = nil
+                    self.secondaryCall = nil
+                    self.incomingHUD?.dismiss()
+                    self.engine = nil
+                    if self.lineState != .needsPairing {
                         self.lineState = .retrying
                         self.lineDetail = "Calling engine restarted; reconnecting…"
                         self.scheduleReconnect(delaySeconds: 3)
@@ -219,15 +253,21 @@ public final class JioJoinStore: ObservableObject {
                 "registrar": "sip:\(cfg.homeDomain)",
                 "identity": cfg.publicIdentity,
                 "authUser": cfg.privateIdentity,
-                "authRealm": cfg.homeDomain,
+                "authRealm": cfg.realm,
                 "password": cfg.password,
-                "instanceId": deviceId,
+                "instanceId": cfg.instanceId,
+                "rtpPort": 52000,
+                "expires": 3600,
                 "pani": cfg.pani,
                 "tlsName": RouterConstants.hostname,
             ])
         } catch {
-            lineState = .error
+            generation = UUID()
+            mgr.stop()
+            engine = nil
+            lineState = .retrying
             lineDetail = error.localizedDescription
+            scheduleReconnect(delaySeconds: 10)
         }
     }
 
@@ -236,6 +276,7 @@ public final class JioJoinStore: ObservableObject {
         reconnectTask = Task {
             try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
+            reconnectTask = nil
             await connect()
         }
     }
@@ -243,7 +284,8 @@ public final class JioJoinStore: ObservableObject {
     // MARK: - Call Controls
 
     public func dial(_ raw: String) async {
-        guard let cfg = config, lineState == .registered else {
+        guard call == nil, secondaryCall == nil else { return }
+        guard let cfg = config, lineState == .registered, let engine else {
             notice = "Line is not connected."
             return
         }
@@ -260,17 +302,18 @@ public final class JioJoinStore: ObservableObject {
                 name: resolvedName,
                 state: .dialing
             )
+            let pending = call?.id
             do {
-                let reply = try await engine?.request("dial", params: [
+                let reply = try await engine.request("dial", params: [
                     "uri": PhoneNumber.buildDialUri(dial: dialStr, homeDomain: cfg.homeDomain),
                     "number": dialStr,
                 ])
-                if let cid = reply?["callId"] as? Int {
+                if call?.id == pending, let cid = reply["callId"] as? Int {
                     call?.engineCallId = cid
                 }
             } catch {
                 notice = error.localizedDescription
-                call = nil
+                if call?.id == pending { call = nil }
             }
         }
     }
@@ -312,6 +355,7 @@ public final class JioJoinStore: ObservableObject {
         guard let waiting = secondaryCall, let cid = waiting.engineCallId else { return }
         do {
             _ = try await engine?.request("answer", params: ["callId": cid])
+            guard secondaryCall?.id == waiting.id else { return }
             let prev = call
             call = CallSession(
                 id: waiting.id,
@@ -342,6 +386,7 @@ public final class JioJoinStore: ObservableObject {
         guard var primary = call, var sec = secondaryCall, sec.state != .incoming else { return }
         do {
             _ = try await engine?.request("swap")
+            guard call?.id == primary.id, secondaryCall?.id == sec.id else { return }
             primary.held = true
             sec.held = false
             call = sec
@@ -404,9 +449,14 @@ public final class JioJoinStore: ObservableObject {
     }
 
     public func blockNumber(_ number: String) async {
-        guard let addr = router?.address else { return }
+        guard !busy, let addr = router?.address else { return }
+        busy = true
+        defer { busy = false }
         let trimmed = number.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard trimmed.range(of: #"^[0-9]{4,8}$"#, options: .regularExpression) != nil else {
+            otpError = "Enter the 4 to 8 digit code."
+            return
+        }
         if (try? await routerClient.mutateBlockedContact(routerAddress: addr, deviceId: deviceId, number: trimmed, add: true)) != nil {
             blockedContacts = (try? await routerClient.listBlockedContacts(routerAddress: addr, deviceId: deviceId)) ?? blockedContacts
         }
@@ -435,12 +485,14 @@ public final class JioJoinStore: ObservableObject {
         switch event {
         case .reg(let state, let code, let reason, _):
             if state == "registered" {
+                reconnectTask?.cancel()
                 lineState = .registered
                 lineDetail = config?.displayNumber ?? "Connected"
             } else if state == "registering" {
                 lineState = .connecting
                 lineDetail = "Registering…"
-            } else if state == "failed" {
+            } else if state == "failed" || state == "unregistered" {
+                scheduleReconnect(delaySeconds: 8)
                 lineState = .retrying
                 lineDetail = reason.isEmpty ? "Registration failed (\(code))" : reason
             }
@@ -459,6 +511,10 @@ public final class JioJoinStore: ObservableObject {
             ))
         case .call(let ev):
             handleCallEvent(ev)
+            if call == nil && secondaryCall == nil && lineState == .retrying { scheduleReconnect(delaySeconds: 3) }
+        case .transport(let state, _) where state == "disconnected" || state == "rejected":
+            lineState = .retrying
+            scheduleReconnect(delaySeconds: 5)
         default:
             break
         }
@@ -468,81 +524,42 @@ public final class JioJoinStore: ObservableObject {
         let canonical = PhoneNumber.canonical(ev.number)
         let displayName = ev.name.isEmpty ? (contacts.lookup(canonical) ?? "") : ev.name
 
-        // Promoted secondary call becomes primary
-        if !ev.secondary, let sec = secondaryCall, sec.engineCallId == ev.callId {
-            secondaryCall = nil
-            var promoted = sec
-            promoted.state = ev.state
-            promoted.held = ev.held
-            promoted.remoteHeld = ev.remoteHeld
-            call = promoted
-            return
-        }
-
-        if ev.secondary || (secondaryCall?.engineCallId == ev.callId) {
-            if ev.state == .ended {
-                if let sec = secondaryCall {
-                    recordCompleted(sec, elsewhere: ev.elsewhere)
-                }
-                secondaryCall = nil
-            } else if var sec = secondaryCall {
-                sec.state = ev.state
-                sec.held = ev.held
-                sec.remoteHeld = ev.remoteHeld
-                if ev.state == .active && sec.answeredAt == nil { sec.answeredAt = Date() }
-                secondaryCall = sec
-            } else {
-                secondaryCall = CallSession(
-                    engineCallId: ev.callId,
-                    direction: ev.direction,
-                    number: canonical,
-                    name: displayName,
-                    state: ev.state,
-                    held: ev.held,
-                    remoteHeld: ev.remoteHeld,
-                    codec: ev.codec,
-                    waiting: ev.waiting
-                )
-            }
-            return
-        }
-
+        // A slot can change before the command reply arrives. Match by ID
+        // first so late events never erase the other dialog.
+        let front = call?.engineCallId == ev.callId ||
+            (call?.engineCallId == nil && call?.direction == .outgoing && ev.direction == .outgoing)
+        let back = secondaryCall?.engineCallId == ev.callId
         if ev.state == .ended {
-            incomingHUD?.dismiss()
-            if let existing = call {
-                recordCompleted(existing, elsewhere: ev.elsewhere)
+            if front, let ended = call {
+                incomingHUD?.dismiss()
+                recordCompleted(ended, elsewhere: ev.elsewhere)
+                call = nil
+            } else if back, let ended = secondaryCall {
+                recordCompleted(ended, elsewhere: ev.elsewhere)
+                secondaryCall = nil
             }
-            call = nil
             return
         }
-
-        if var current = call, current.engineCallId == nil || current.engineCallId == ev.callId {
-            current.engineCallId = ev.callId
-            current.state = ev.state
-            current.held = ev.held
-            current.remoteHeld = ev.remoteHeld
-            current.muted = ev.muted
-            if !ev.codec.isEmpty { current.codec = ev.codec }
-            if ev.state == .active && current.answeredAt == nil {
-                current.answeredAt = Date()
-                incomingHUD?.dismiss()
-            }
+        let existing = front ? call : (back ? secondaryCall : nil)
+        var current = existing ?? CallSession(engineCallId: ev.callId, direction: ev.direction,
+            number: canonical, name: displayName, state: ev.state)
+        current.engineCallId = ev.callId
+        current.state = ev.state
+        current.held = ev.held
+        current.remoteHeld = ev.remoteHeld
+        current.muted = ev.muted
+        current.waiting = ev.waiting
+        if !ev.codec.isEmpty { current.codec = ev.codec }
+        if ev.state == .active && current.answeredAt == nil { current.answeredAt = Date() }
+        if ev.secondary {
+            if front { call = secondaryCall }
+            secondaryCall = current
+        } else {
+            if back { secondaryCall = call }
             call = current
-        } else if ev.direction == .incoming {
-            let incoming = CallSession(
-                engineCallId: ev.callId,
-                direction: .incoming,
-                number: canonical,
-                name: displayName,
-                state: ev.state,
-                held: ev.held,
-                remoteHeld: ev.remoteHeld,
-                codec: ev.codec
-            )
-            call = incoming
-            if ev.state == .incoming {
+            if ev.state == .incoming && existing == nil {
                 incomingHUD?.present(callerName: displayName.isEmpty ? canonical : displayName, number: canonical)
-            }
+            } else if ev.state != .incoming { incomingHUD?.dismiss() }
         }
     }
 

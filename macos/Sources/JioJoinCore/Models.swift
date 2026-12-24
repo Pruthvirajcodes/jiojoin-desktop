@@ -8,6 +8,8 @@ public struct ProvisioningConfig: Sendable, Equatable, Codable {
     public let password: String
     public let homeDomain: String
     public let displayNumber: String
+    public let realm: String
+    public let instanceId: String
     public let pani: String
 
     public init(
@@ -18,6 +20,8 @@ public struct ProvisioningConfig: Sendable, Equatable, Codable {
         password: String,
         homeDomain: String,
         displayNumber: String,
+        realm: String,
+        instanceId: String,
         pani: String
     ) {
         self.sipServer = sipServer
@@ -27,6 +31,8 @@ public struct ProvisioningConfig: Sendable, Equatable, Codable {
         self.password = password
         self.homeDomain = homeDomain
         self.displayNumber = displayNumber
+        self.instanceId = instanceId
+        self.realm = realm
         self.pani = pani
     }
 }
