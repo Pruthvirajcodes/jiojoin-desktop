@@ -456,8 +456,14 @@ static void device_label(char *label, size_t size, const pjmedia_aud_dev_info *i
 {
     snprintf(label, size, "%s", info[index].name);
 #ifdef __APPLE__
+    size_t n = strlen(info[index].name);
+    /* Keep a tagged pin selectable after its duplicate is unplugged. */
+    pj_bool_t tagged = (!strncmp(g.input_name, info[index].name, n) &&
+                        !strncmp(g.input_name + n, " [", 2)) ||
+                       (!strncmp(g.output_name, info[index].name, n) &&
+                        !strncmp(g.output_name + n, " [", 2));
     for (unsigned j = 0; j < count; ++j) {
-        if (j == index || strcmp(info[j].name, info[index].name)) continue;
+        if (!tagged && (j == index || strcmp(info[j].name, info[index].name))) continue;
         AudioObjectPropertyAddress addr = { kAudioDevicePropertyDeviceUID,
             kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
         CFStringRef uid = NULL;
@@ -919,10 +925,17 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
 
     state_lock();
     if (g.call != PJSUA_INVALID_ID || g.dialing) {
-        /* JUICE supports 2 simultaneous calls (call waiting). Accept a 2nd
-         * incoming call while a primary call is active unless we're mid-dial
-         * or already tracking a second call. */
-        if (g.call != PJSUA_INVALID_ID && !g.dialing && g.second_call == PJSUA_INVALID_ID) {
+        /* make_call returns before the outgoing INVITE is confirmed. A
+         * competing INVITE during that window is glare, not call waiting.
+         * Never take a PJSIP dialog lock while holding our state lock. */
+        pjsua_call_id primary = g.call;
+        pjsua_call_info active;
+        state_unlock();
+        pj_bool_t established = primary != PJSUA_INVALID_ID &&
+            pjsua_call_get_info(primary, &active) == PJ_SUCCESS &&
+            active.state == PJSIP_INV_STATE_CONFIRMED;
+        state_lock();
+        if (established && primary == g.call && !g.dialing && g.second_call == PJSUA_INVALID_ID) {
             pjsua_msg_data msg;
             pjsip_generic_string_hdr alert_hdr;
             pj_str_t alert_name = pj_str("Alert-Info");
@@ -1474,6 +1487,7 @@ static void cmd_dial(int id, pj_json_elem *a, pj_pool_t *pool)
     copy_str(g.remote_number, sizeof(g.remote_number), &number);
     g.remote_name[0] = '\0';
     g.answered_elsewhere = PJ_FALSE;
+    g.recoveries = 0;
     g.dialing = PJ_TRUE;
     state_unlock();
 

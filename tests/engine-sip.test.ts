@@ -261,7 +261,24 @@ describe.skipIf(!runnable)("engine on the wire", () => {
     gateway.onRequest = (request) => {
       if (request.start.startsWith("INVITE")) {
         gateway.respond(request, "100 Trying");
-        gateway.respond(request, "486 Busy Here");
+        // Race a second INVITE with the unconfirmed outgoing dialog.
+        const contact = /<([^>]+)>/.exec(header(request, "contact"))?.[1];
+        const via = `Via: SIP/2.0/TLS 127.0.0.1:${gateway.port};branch=z9hG4bK-glare`;
+        const from = "From: <sip:test@xx.wln.ims.example.test>;tag=gw-glare";
+        gateway.send([
+          `INVITE ${contact} SIP/2.0`, via, "Max-Forwards: 70", from,
+          `To: <${LINE.publicIdentity}>`, "Call-ID: glare", "CSeq: 1 INVITE",
+          `Contact: <sip:127.0.0.1:${gateway.port};transport=tls>`,
+          "Content-Type: application/sdp",
+        ], request.body);
+        void gateway.next((m) => header(m, "call-id") === "glare" && !m.start.startsWith("SIP/2.0 100"))
+          .then((response) => {
+            gateway.send([
+              `ACK ${contact} SIP/2.0`, via, "Max-Forwards: 70", from,
+              `To: ${header(response, "to")}`, "Call-ID: glare", "CSeq: 1 ACK",
+            ]);
+            gateway.respond(request, "486 Busy Here");
+          });
       } else registrar(gateway)(request);
     };
     await engine.request("dial", { uri: buildDialUri("09876543210", LINE.homeDomain), number: "09876543210" });
@@ -270,6 +287,8 @@ describe.skipIf(!runnable)("engine on the wire", () => {
       (event): event is Extract<EngineEvent, { event: "call" }> => event.event === "call" && event.state === "ended",
     );
     expect(ended).toMatchObject({ direction: "out", code: 486, number: "09876543210" });
+    const glare = gateway.received.find((m) => header(m, "call-id") === "glare" && !m.start.startsWith("SIP/2.0 100"));
+    expect(glare?.start).toBe("SIP/2.0 486 Busy Here");
 
     const invite = await gateway.next((message) => message.start.startsWith("INVITE"));
     // PJSIP prints user= before other URI parameters; the order carries no meaning.
