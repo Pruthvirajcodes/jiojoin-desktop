@@ -3,11 +3,11 @@
   <h1>JioJoin Desktop</h1>
   <p>
     Make and receive calls on your Jio fixed line (JioFiber / AirFiber voice) from your computer.<br>
-    Talks directly to the voice gateway on your Jio router over the LAN. Beta: used on macOS and Linux; Windows builds exist but have never been run.
+    Talks directly to the voice gateway on your Jio router over the LAN.
   </p>
-  <h3><a href="https://github.com/Pruthvirajcodes/jiojoin-desktop/releases">Download the latest release</a></h3>
+  <h3><a href="https://github.com/Pruthvirajcodes/jiojoin-desktop/releases/latest">Download the latest stable release</a></h3>
   <p>
-    macOS 12+ · Apple silicon · not notarised<br>
+    macOS 13+ · Apple silicon · not notarised<br>
     Linux x64 AppImage · Secret Service keyring<br>
     Windows x64 installer · untested
   </p>
@@ -26,9 +26,9 @@
 
 ## Install
 
-Download from [Releases](https://github.com/Pruthvirajcodes/jiojoin-desktop/releases). Builds are not signed or notarised.
+Download [JioJoin Desktop](https://github.com/Pruthvirajcodes/jiojoin-desktop/releases/latest). Mac builds are ad-hoc signed and not notarised.
 
-- **macOS** (Apple silicon, macOS 12+): open the `.dmg` and drag the app to Applications. First launch: right-click → **Open**, or run `xattr -dr com.apple.quarantine "/Applications/JioJoin Desktop.app"`.
+- **macOS** (Apple silicon, macOS 13+) — Open the `.dmg` and drag the app to Applications. If macOS blocks the first launch, go to **System Settings → Privacy & Security → Open Anyway**.
 - **Linux** (x64): `chmod +x jiojoin-desktop-*.AppImage` and run it. Sign-in is kept in the Secret Service keyring (GNOME Keyring, KWallet) when one is running.
 - **Windows** (x64, untested): run the installer and confirm under SmartScreen → **More info**.
 

@@ -34,9 +34,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.jiojoin.mac</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.4.0</string>
+  <string>1.0.0</string>
   <key>CFBundleExecutable</key>
   <string>JioJoinMac</string>
   <key>CFBundlePackageType</key>

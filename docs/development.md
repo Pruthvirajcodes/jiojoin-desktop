@@ -4,7 +4,7 @@
 
 All platforms need [bun](https://bun.sh), a C toolchain, `make`, `perl` and `pkg-config`.
 
-- **macOS**: Xcode Command Line Tools and `pkg-config` (`brew install pkg-config`). Builds target `MACOSX_DEPLOYMENT_TARGET=12.0` by default.
+- **macOS** requires Xcode Command Line Tools and `pkg-config` (`brew install pkg-config`). The engine targets macOS 12. Desktop and SwiftUI require macOS 13+, and Blood requires macOS 15+.
 - **Linux**: `build-essential`, `pkg-config` and ALSA headers (e.g. `libasound2-dev`).
 - **Windows**: MSYS2 (`MINGW64`) with `base-devel`, `patch`, `tar`, `perl`, `mingw-w64-x86_64-gcc` and `mingw-w64-x86_64-pkgconf`. Run `bash engine/scripts/build-engine.sh` from a MINGW64 shell.
 
@@ -64,7 +64,7 @@ OpenSSL and the codecs are linked statically on every platform, so the engine ne
 
 | Platform | Engine | App package |
 | --- | --- | --- |
-| macOS arm64 | Built and tested | `.dmg`, ad-hoc signed, not notarised; macOS 12+ |
+| macOS arm64 | Built and tested | `.dmg`, ad-hoc signed, not notarised, macOS 13+ |
 | Linux x64 | Built and tested on Arch | AppImage, built on Ubuntu 22.04 for older glibc compatibility |
 | Windows x64 | Built in CI, never run | NSIS installer (`.exe`) |
 

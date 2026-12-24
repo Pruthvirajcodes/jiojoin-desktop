@@ -15,6 +15,11 @@ permissions:
 
 jobs:
   macos:
+    # A branch and tag push can request two ARM runners for the same commit.
+    # Keep both builds, including pending tag builds, and run them in turn.
+    concurrency:
+      group: build-macos-${{ github.sha }}
+      queue: max
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -59,7 +64,31 @@ jobs:
           name: jiojoin-blood-macos-arm64
           path: blood/dist/JioJoin-Blood-macos-arm64.zip
           if-no-files-found: error
-      - run: bun run package:mac
+      - name: Check native versions against Desktop
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          for app in "macos/dist/JioJoin.app" "blood/JioJoin Blood.app"; do
+            actual="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+            if [[ "$actual" != "${version%%-*}" ]]; then
+              echo "$app version $actual does not match Desktop $version" >&2
+              exit 1
+            fi
+          done
+          grep -F "version: \"${version%%-*}\"" blood/app/package.blood
+          grep -F "APP_VERSION: str = \"$version\"" blood/core/diag.blood
+      - name: Package Desktop and verify the matching Blood sign-in build
+        shell: bash
+        run: |
+          digest="$(unzip -p blood/dist/JioJoin-Blood-macos-arm64.zip 'JioJoin Blood.app/Contents/MacOS/JioJoin' | shasum -a 256 | cut -d' ' -f1)"
+          if [[ "$digest" != "$JIOJOIN_BLOOD_SHA256" ]]; then
+            echo "Blood ZIP does not match the digest passed to Desktop" >&2
+            exit 1
+          fi
+          bun run package:mac
+          if ! LC_ALL=C grep -aFq "$digest" "dist/mac-arm64/JioJoin Desktop.app/Contents/Resources/app.asar"; then
+            echo "Packaged Desktop is missing the Blood executable digest" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: jiojoin-desktop-macos-arm64
@@ -184,5 +213,9 @@ jobs:
           prerelease=""
           if [[ "$TAG" == *-* ]]; then prerelease="--prerelease"; fi
           gh release create "$TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --title "JioJoin Desktop $TAG" \
-            --notes "New Blood client ZIP for Apple silicon, macOS 15+. Install the matching Desktop DMG and use the JioJoin menu to copy your existing sign-in to Blood. Quit Desktop before opening Blood. Desktop for macOS 12+ (Apple silicon), Linux x64 and Windows x64. The optional SwiftUI beta ZIP requires macOS 13+ and a separate pairing slot. Run only one client at a time. See README for installation and limitations. No Apple notarisation." \
+            --notes "Desktop runs on Apple silicon (macOS 13+) and Linux x64. The Windows x64 installer is untested. Mac builds are ad-hoc signed and not notarised.
+
+          The optional Blood beta (macOS 15+) shares your Desktop pairing slot. Install the DMG and Blood ZIP from this release. In Desktop, choose JioJoin → Copy sign-in to JioJoin Blood…, then quit Desktop before opening Blood.
+
+          The SwiftUI beta (macOS 13+) needs a separate pairing slot. Run only one client at a time. See the [installation guide](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/README.md#install)." \
             $prerelease

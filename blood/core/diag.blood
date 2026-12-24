@@ -1,6 +1,6 @@
 namespace phone
 
-pub const APP_VERSION: str = "1.0.0-beta.5"
+pub const APP_VERSION: str = "1.0.0"
 
 pub struct OntInfo {
     model: str = ""

@@ -68,7 +68,7 @@ test "parse_ont extracts router metadata and diagnostics report omits caller num
         log.record("info", "line", "SIP 200 OK")
         let report = diagnostics_report(s, log)
         assert report.contains("JioJoin Blood diagnostics")
-        assert report.contains("Version: 1.0.0-beta.5")
+        assert report.contains("Version: $APP_VERSION\n")
         assert report.contains("JIDU6J11")
         assert report.contains("Incoming: 1, Outgoing: 0")
         assert !report.contains("9876543210")

@@ -1,6 +1,6 @@
 Package {
     name: "jio"
-    version: "0.1.0"
+    version: "1.0.0"
     entry: "jio.main"
     ffi: .Some { value: Ffi { symbols: ["_NSGetExecutablePath"] } }
     deps: [
