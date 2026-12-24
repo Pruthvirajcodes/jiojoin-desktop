@@ -1,6 +1,10 @@
 --- a/pjmedia/src/pjmedia-audiodev/coreaudio_dev.m
 +++ b/pjmedia/src/pjmedia-audiodev/coreaudio_dev.m
-@@ -686,3 +686,22 @@
+@@ -683,6 +683,25 @@
+     return PJ_SUCCESS;
+ }
+-
++
 +#if COREAUDIO_MAC
 +/* Resolve a global PJMEDIA index against the very same factory snapshot
 + * that ca_factory_create_stream uses. Do not infer this order from HAL. */
