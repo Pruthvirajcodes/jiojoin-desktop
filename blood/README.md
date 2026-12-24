@@ -16,6 +16,10 @@ A macOS update or new ad-hoc build may prompt for Keychain access again. Run `"/
 
 The first run imports Desktop’s audio preferences. The last 100 calls and device choices live in `~/Library/Application Support/JioJoin Blood/state.json`. Treat that file as private. Selecting a recent call fills the field. Only **Call** starts dialing. The gateway must be reachable over local IPv4 and match the pinned public key. Router firmware with a different key may be unsupported.
 
+## Logs and diagnostics
+
+Structured, privacy-redacted app and engine logs (`app`, `router`, `line`, `audio`, `call`, and `jiojoin-engine` PJSIP/CoreAudio diagnostics) are written to `~/Library/Logs/JioJoin Blood/app.log` (mode `0600`, rotated at 1 MiB to `app.log.1`). Phone numbers, SIP usernames, device IDs, UUIDs, regional IMS domains, IPv6 addresses, home paths, and secrets are scrubbed before hitting disk or the UI. Open **Diagnostics** in the sidebar to inspect live router/audio state and recent logs, reveal `app.log` in Finder, or save a shareable redacted diagnostics report.
+
 ## Build and test
 
 Install Blood 0.0.19. From the repository root run `bun run engine:build`, then run these commands.

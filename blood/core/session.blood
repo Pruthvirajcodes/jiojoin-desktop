@@ -35,6 +35,13 @@ pub struct State {
     ready: bool = false
     route: Route = Route {}
     check_audio_at: u64 = 0
+    ont: OntInfo = OntInfo {}
+    show_diag: bool = false
+    diag_status: str = ""
+    reveal_log: bool = false
+    export_diag: bool = false
+    log_rev: u64 = 1
+    log_preview: Vec<str> = []
 }
 
 pub fn elapsed(slot: Slot, now: u64) -> u64 {
@@ -77,7 +84,7 @@ pub fn route_event(mut s: State, move d: Dialog) {
             if s.front.phase == .Ringing { s.front.phase = .Connecting }
         }
         let fresh = !primary && !secondary
-        if d.incoming && d.phase == .Ringing && fresh { s.notify = true }
+        if d.incoming && d.phase == .Ringing && fresh { s.notify = true; s.show_diag = false }
         let old = if d.secondary { s.back.started } else { s.front.started }
         let start = if d.phase == .Active && old == 0 { s.now } else { old }
         // The engine detaches the old bridge before the hold response arrives.

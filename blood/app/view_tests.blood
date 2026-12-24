@@ -71,3 +71,20 @@ test "the Mac requires a physical device as well as both bridge edges" {
         assert bridge_ready(bridge) == (i == 3)
     }
 }
+
+test "diagnostics drawer toggles cleanly and incoming calls dismiss it" {
+    let s = phone.State { ready: true, endpoint: "192.168.31.1", local: "192.168.31.150" }
+    s.log_preview.push("2026-12-24T12:00:00Z info [line] SIP registration 200 OK")
+    let scene = ui.Scene.open<Msg>(512, 648.0, 530.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    let toggle = ui.key("window").child("sidebar").child("diag_btn")
+    scene.input_with(mut s, .Activate { id: toggle }, draw_window, apply_input)
+    assert s.show_diag
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    let reveal = ui.key("window").child("body").child("diag").child("diag_actions").child("reveal_log")
+    scene.input_with(mut s, .Activate { id: reveal }, draw_window, apply_input)
+    assert s.reveal_log
+    phone.route_event(mut s, phone.Dialog { id: 1, number: "caller", incoming: true, phase: .Ringing, muted: false, secondary: false })
+    assert !s.show_diag && s.notify
+}

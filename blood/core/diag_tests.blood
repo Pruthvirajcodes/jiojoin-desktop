@@ -1,0 +1,76 @@
+namespace phone
+
+test "redactor scrubs numbers, sip users, device ids, uuids, circle domains, ipv6, and secrets while keeping dates" {
+    let secrets = ["/Users/alice", "supersecretpass"]
+    let raw = "2026-12-24 calling sip:+919226114299@mh.wln.ims.jio.com from 02:aa:bb:cc:dd:ee uuid 550e8400-e29b-41d4-a716-446655440000 ip 2405:201:1004:abc::12 home /Users/alice pw supersecretpass tel:+919876543210"
+    let clean = redact(raw, secrets)
+    assert clean.starts_with("2026-12-24 ")
+    assert !clean.contains("9226114299")
+    assert !clean.contains("9876543210")
+    assert !clean.contains("mh.wln.ims.jio.com")
+    assert !clean.contains("02:aa:bb:cc:dd:ee")
+    assert !clean.contains("550e8400-e29b-41d4-a716-446655440000")
+    assert !clean.contains("2405:201:1004")
+    assert !clean.contains("/Users/alice")
+    assert !clean.contains("supersecretpass")
+    assert clean.contains("sip:<user>@<ims-domain>")
+    assert clean.contains("<device-id>")
+    assert clean.contains("<uuid>")
+    assert clean.contains("<ipv6>")
+    assert clean.contains("tel:<number>")
+    // Private LAN IPv4 and short clock times stay readable for debugging.
+    let lan = redact("media local=192.168.31.150:52010 remote=192.168.31.1:49010 Call time: 00:02:37", [])
+    assert lan.contains("192.168.31.150:52010") && lan.contains("192.168.31.1:49010") && lan.contains("00:02:37")
+}
+
+test "logger writes redacted timestamped lines, bounds memory, and rotates at max_bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let log = Log { path: "app.log", max_bytes: 120, max_lines: 3 }
+        log.add_secret("secret-token")
+        log.record("info", "app", "starting secret-token")
+        log.record("warn", "engine", "call from +919876543210 failed")
+        log.record("error", "audio", "coreaudio device 136 error -10851")
+        log.record("info", "line", "registered 200 OK")
+        assert log.lines.len() == 3
+        assert log.rev == 5
+        assert std.sys.Fs.exists("app.log")?
+        assert std.sys.Fs.exists("app.log.1")?
+        let archived = std.sys.Fs.read_text("app.log.1")?
+        let current = std.sys.Fs.read_text("app.log")?
+        assert !archived.contains("secret-token") && archived.contains("<redacted>")
+        assert !archived.contains("9876543210") && !current.contains("9876543210")
+        assert current.contains("registered 200 OK") || archived.contains("registered 200 OK")
+    }
+}
+
+test "stderr framer splits partial chunks and parses engine log levels" {
+    let framer = StderrLines {}
+    let out: Vec<str> = []
+    framer.feed("3 pjsua_core.c ready\n2 coreaudio_dev.c err", mut out)
+    assert out.len() == 1 && out[0] == "3 pjsua_core.c ready"
+    framer.feed(" -10851\n1 fatal crash\n", mut out)
+    assert out.len() == 3
+    let (l0, m0) = parse_engine_log(out[0])
+    let (l1, m1) = parse_engine_log(out[1])
+    let (l2, m2) = parse_engine_log(out[2])
+    assert l0 == "info" && m0 == "pjsua_core.c ready"
+    assert l1 == "warn" && m1 == "coreaudio_dev.c err -10851"
+    assert l2 == "error" && m2 == "fatal crash"
+}
+
+test "parse_ont extracts router metadata and diagnostics report omits caller numbers" {
+    let .Some(info) = parse_ont(r#"{"ModelNum":"JIDU6J11","SwVersion":"R3.2.6","JFVVer":"1.5.5","JFVRegStatus":"Registered","IPv6Available":true}"#)? else { assert false; return }
+    assert info.model == "JIDU6J11" && info.firmware == "R3.2.6" && info.juice == "1.5.5" && info.ims == "Registered" && info.ipv6 == "yes"
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let s = State { ready: true, endpoint: "192.168.31.1", local: "192.168.31.150", ont: move info }
+        record(mut s, Slot { phase: .Active, number: "+919876543210", incoming: true })
+        let log = Log {}
+        log.record("info", "line", "SIP 200 OK")
+        let report = diagnostics_report(s, log)
+        assert report.contains("JioJoin Blood diagnostics")
+        assert report.contains("Version: 1.0.0-beta.5")
+        assert report.contains("JIDU6J11")
+        assert report.contains("Incoming: 1, Outgoing: 0")
+        assert !report.contains("9876543210")
+    }
+}

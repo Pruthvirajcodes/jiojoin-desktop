@@ -7,10 +7,15 @@ fn shell(_s: phone.State, mut sh: ui.app.Shell<u8, Msg>) { sh.window_with(1, "Ji
     }) }
 
 // Route lookup and ipconfig use the same nonblocking child pump as HTTPS.
-fn lookup(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, move cmd: std.sys.Command)
-    needs { std.sys.Process } {
+fn lookup(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, mut log: phone.Log, move cmd: std.sys.Command)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
-        std.sys.IoError { .. } => { s.notice = "No local gateway"; backoff(mut s); return }
+        std.sys.IoError { .. } => {
+            log_event(mut s, mut log, "warn", "router", "failed to spawn route/ip lookup")
+            s.notice = "No local gateway"
+            backoff(mut s)
+            return
+        }
     }
     child.close_stdin()
     requests.push_linear(move child)
@@ -23,18 +28,29 @@ fn credential() -> str needs { ui.desktop.CredentialHost } {
 
 // Keep router waits out of the window loop. Only one request owns a
 // response at a time. Drain both pipes before taking the completed child.
-fn begin(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, op: phone.Operation)
-    needs { std.sys.Process, ui.desktop.CredentialHost } {
+fn begin(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, mut log: phone.Log, op: phone.Operation)
+    needs { std.sys.Process, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Fs } {
     let id = if op is .Provision { credential() } else { "" }
-    if op is .Provision && !phone.valid_id(id) { s.notice = "Sign-in required"; backoff(mut s); return }
+    if !id.is_empty() { log.add_secret(id) }
+    if op is .Provision && !phone.valid_id(id) {
+        log_event(mut s, mut log, "warn", "router", "no valid device id in Keychain; sign-in required")
+        s.notice = "Sign-in required"
+        backoff(mut s)
+        return
+    }
     let child = try { phone.begin_request(s.endpoint, id, op)? } catch {
-        std.sys.IoError { .. } => { s.notice = "Router unavailable"; backoff(mut s); return }
+        std.sys.IoError { .. } => {
+            log_event(mut s, mut log, "warn", "router", "failed to start router request")
+            s.notice = "Router unavailable"
+            backoff(mut s)
+            return
+        }
     }
     requests.push_linear(move child)
 }
 
-fn connect_step(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, mut session: Session)
-    -> bool needs { std.sys.Process, ui.desktop.CredentialHost } {
+fn connect_step(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, mut session: Session, mut log: phone.Log)
+    -> bool needs { std.sys.Process, ui.desktop.CredentialHost, std.sys.Clock, std.sys.Fs } {
     if !requests.is_empty_linear() {
         let result = try { requests[0].wait_within(100000)? } catch {
             std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown)
@@ -43,41 +59,67 @@ fn connect_step(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, mut sess
         let child = try { requests.pop_linear()? } catch { std.NotFound => return false }
         if exit != .Code(0) {
             child.abort()
+            log_event(mut s, mut log, "warn", "router", "request failed during ${phone.status_name(s.line.status)}")
             s.notice = "Router unavailable"
             backoff(mut s)
             return true
         }
         let response = try { child.close()? } catch {
-            std.sys.IoError { .. } => { s.notice = "Router read failed"; backoff(mut s); return true }
+            std.sys.IoError { .. } => {
+                log_event(mut s, mut log, "warn", "router", "router response read failed")
+                s.notice = "Router read failed"
+                backoff(mut s)
+                return true
+            }
         }
         if s.line.status == .Discover {
             if s.endpoint.is_empty() {
                 let .Some(route) = phone.local_route(response.stdout) else {
-                    s.notice = "No local gateway"; backoff(mut s); return true
+                    log_event(mut s, mut log, "warn", "router", "no private local gateway found")
+                    s.notice = "No local gateway"
+                    backoff(mut s)
+                    return true
                 }
+                log_event(mut s, mut log, "info", "router", "gateway ${route.address} via ${route.iface}")
                 s.endpoint = move route.address
                 let cmd = std.sys.command("/usr/sbin/ipconfig")
                 cmd.args = ["getifaddr", move route.iface]
                 cmd.timeout_ns = 1200000000
-                lookup(mut s, mut requests, move cmd)
+                lookup(mut s, mut requests, mut log, move cmd)
             } else {
                 let ip = response.stdout.trim()
-                if !phone.private_ip(ip) { s.notice = "No local address"; backoff(mut s); return true }
+                if !phone.private_ip(ip) {
+                    log_event(mut s, mut log, "warn", "router", "no private local IP address")
+                    s.notice = "No local address"
+                    backoff(mut s)
+                    return true
+                }
+                log_event(mut s, mut log, "info", "router", "local address $ip; probing ONT")
                 s.local = move ip
                 s.line = phone.advance(s.line, .Gateway) ?? s.line
-                begin(mut s, mut requests, .Probe)
+                begin(mut s, mut requests, mut log, .Probe)
             }
         } else if s.line.status == .Probe {
-            if !(phone.ont(response.stdout) ?? false) { s.notice = "Unknown router"; backoff(mut s); return true }
+            let .Some(info) = phone.parse_ont(response.stdout) ?? .None else {
+                log_event(mut s, mut log, "warn", "router", "ONT probe rejected unknown router at ${s.endpoint}")
+                s.notice = "Unknown router"
+                backoff(mut s)
+                return true
+            }
+            log_event(mut s, mut log, "info", "router", "ONT model=${info.model} fw=${info.firmware} juice=${info.juice} ims=${info.ims} ipv6=${info.ipv6}")
+            s.ont = move info
             s.line = phone.advance(s.line, .Router) ?? s.line
-            begin(mut s, mut requests, .Provision)
+            begin(mut s, mut requests, mut log, .Provision)
         } else if s.line.status == .Credentials {
             let g = phone.Gateway { address: s.endpoint.clone(), local: s.local.clone() }
             let .Some(a) = phone.account(response.stdout, g) else {
+                log_event(mut s, mut log, "warn", "router", "account XML missing required SIP fields")
                 s.notice = "Could not load line"
                 backoff(mut s)
                 return true
             }
+            log.add_secret(a.domain)
+            log_event(mut s, mut log, "info", "router", "account credentials loaded; starting SIP registration")
             s.domain = move a.domain
             s.queued.push(.Register(move a.fields))
             s.line = phone.advance(s.line, .Loaded) ?? s.line
@@ -90,10 +132,11 @@ fn connect_step(mut s: phone.State, mut requests: Vec<std.sys.IoChild>, mut sess
     s.line = phone.advance(s.line, .Retry) ?? s.line
     s.endpoint = ""
     s.local = ""
+    log_event(mut s, mut log, "info", "router", "discovering local gateway (attempt ${s.line.attempts + 1})")
     let cmd = std.sys.command("/sbin/route")
     cmd.args = ["-n","get","default"]
     cmd.timeout_ns = 1200000000
-    lookup(mut s, mut requests, move cmd)
+    lookup(mut s, mut requests, mut log, move cmd)
     true
 }
 
@@ -114,19 +157,26 @@ fn idle_wait_for(s: phone.State, session: Session, has_request: bool) -> u64 {
 }
 
 fn run() -> u8 needs { std.os.Libc, ui.WindowHost, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, ui.desktop.Host, ui.desktop.CredentialHost } {
-    let dir = std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/JioJoin Blood")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = std.path.join(home, "Library/Application Support/JioJoin Blood")
+    let log_dir = std.path.join(home, "Library/Logs/JioJoin Blood")
     let path = "$dir/state.json"
+    let log_path = "$log_dir/app.log"
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return 3 }
+    let _ = try { std.sys.Fs.make_dir_all(log_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let log = phone.Log { path: log_path.clone() }
+    if !home.is_empty() { log.add_secret(home) }
     let data = try { phone.load(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid JioJoin state"); return 4 } }
     let first = !(std.sys.Fs.exists(path) ?? true)
     if first {
-        let desktop = std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/JioJoin Desktop/settings.json")
+        let desktop = std.path.join(home, "Library/Application Support/JioJoin Desktop/settings.json")
         let prior = std.sys.Fs.read_text(desktop) ?? ""
         let c = std.json.Cursor.new(prior)
         data.input = c.str_or("inputDevice", "") ?? ""
         data.output = c.str_or("outputDevice", "") ?? ""
     }
     let s = phone.State { prefs: move data, dirty: first }
+    log_event(mut s, mut log, "info", "app", "starting JioJoin Blood ${phone.APP_VERSION} (input=${if s.prefs.input.is_empty() { "default" } else { s.prefs.input }}, output=${if s.prefs.output.is_empty() { "default" } else { s.prefs.output }})")
     let r = ui.app.Runner.open<u8, Msg>()
     defer r.close()
     r.set_idle_wait_ms(16)
@@ -138,14 +188,20 @@ fn run() -> u8 needs { std.os.Libc, ui.WindowHost, std.sys.Process, std.sys.Cloc
         s.now = std.sys.Clock.now()
         if children.is_empty_linear() && s.now >= s.retry_at {
             if start(mut children) {
+                log_event(mut s, mut log, "info", "engine", "started jiojoin-engine")
                 session = Session { deadline: s.now + 12000000000 }
-            } else { s.notice = "Engine not installed"; backoff(mut s) }
+            } else {
+                log_event(mut s, mut log, "error", "engine", "jiojoin-engine binary not found")
+                s.notice = "Engine not installed"
+                backoff(mut s)
+            }
             r.invalidate_all()
         }
         if !children.is_empty_linear() {
             let received = session.revision
             let quiet = s.queued.is_empty()
-            if !pump(mut s, mut session, mut children[0]) {
+            if !pump(mut s, mut session, mut log, mut children[0]) {
+                log_event(mut s, mut log, "warn", "engine", "restarting engine session")
                 requests.drain_with(|move c| c.abort())
                 requests = Vec.new_linear<std.sys.IoChild>()
                 children.drain_with(|move c| stop(move c))
@@ -155,7 +211,7 @@ fn run() -> u8 needs { std.os.Libc, ui.WindowHost, std.sys.Process, std.sys.Cloc
                 backoff(mut s)
                 r.invalidate_all()
             } else {
-                if connect_step(mut s, mut requests, mut session) { r.invalidate_all() }
+                if connect_step(mut s, mut requests, mut session, mut log) { r.invalidate_all() }
                 if !quiet || received != session.revision || previous != phone.elapsed(s.front, s.now) { r.invalidate_all() }
             }
         }
@@ -163,13 +219,49 @@ fn run() -> u8 needs { std.os.Libc, ui.WindowHost, std.sys.Process, std.sys.Cloc
         if !s.queued.is_empty() { r.wake_now() }
         if s.notify {
             s.notify = false
-            try { ui.desktop.notify(ui.desktop.Notification { title: "JioJoin", body: "Incoming call" })? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => std.sys.Stdio.eprintln("Notification unavailable") }
+            try { ui.desktop.notify(ui.desktop.Notification { title: "JioJoin", body: "Incoming call" })? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => log_event(mut s, mut log, "warn", "app", "desktop notification unavailable") }
+        }
+        if s.reveal_log {
+            s.reveal_log = false
+            try {
+                ui.desktop.reveal_file(log.path)?
+                s.diag_status = "Opened log folder in Finder"
+            } catch {
+                ui.desktop.Error.Unsupported | ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => {
+                    s.diag_status = "Could not reveal log file"
+                }
+            }
+            r.invalidate_all()
+        }
+        if s.export_diag {
+            s.export_diag = false
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Save JioJoin diagnostics")
+                default_name: .Some("jiojoin-diagnostics.txt")
+                allowed_extensions: ["txt"]
+            }
+            let picked = try { ui.desktop.save_file(opts)? } catch {
+                ui.desktop.Error.Unsupported | ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => .None
+            }
+            if picked is .Some(dest) {
+                let report = phone.diagnostics_report(s, log)
+                try {
+                    std.sys.Fs.write_atomic(dest, report)?
+                    log_event(mut s, mut log, "info", "app", "exported redacted diagnostics report")
+                    s.diag_status = "Saved diagnostics report"
+                } catch {
+                    std.sys.IoError { .. } => s.diag_status = "Could not save diagnostics report"
+                }
+            }
+            r.invalidate_all()
         }
         if s.dirty {
             s.dirty = false
+            log_event(mut s, mut log, "info", "audio", "saved preferences (input=${if s.prefs.input.is_empty() { "default" } else { s.prefs.input }}, output=${if s.prefs.output.is_empty() { "default" } else { s.prefs.output }})")
             try { phone.save(path, s.prefs)? } catch { std.sys.IoError { .. } => s.notice = "Could not save changes" }
         }
     }
+    log_event(mut s, mut log, "info", "app", "shutting down JioJoin Blood")
     requests.drain_with(|move c| c.abort())
     children.drain_with(|move c| stop(move c))
     if r.open_error_count() > 0 { 2 } else { 0 }

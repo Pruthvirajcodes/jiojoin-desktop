@@ -59,12 +59,12 @@ pub struct Bridge { active: bool, speaker: bool, microphone: bool }
 pub fn Bridge.healthy(b: Bridge) -> bool { b.active && b.speaker && b.microphone }
 
 pub enum Event {
-    Ready, Fatal, Changed, AudioError, Busy(str)
+    Ready, Fatal(str), Changed, AudioError(str), Busy(str)
     Registration { state: str, code: u64 }
-    Transport(str)
+    Transport { state: str, reason: str }
     Level(u64)
     Call(Dialog)
-    Reply { id: u64, ok: bool, devices: Vec<Device>, protocol: u64, bridge: Bridge }
+    Reply { id: u64, ok: bool, error: str, devices: Vec<Device>, protocol: u64, bridge: Bridge }
     Invalid
 }
 
@@ -77,11 +77,11 @@ pub fn decode(line: [u8]) -> Event fails { std.json.Bad } {
     }
     match c.str_or("event", "")? {
         "ready" => if c.u64_or("protocol", 0)? == 1 { .Ready } else { .Invalid }
-        "fatal" => .Fatal
+        "fatal" => .Fatal(c.str_or("error", "")?)
         "devicesChanged" => .Changed
-        "audioError" => .AudioError
+        "audioError" => .AudioError(c.str_or("error", "")?)
         "busyReject" => .Busy(c.str_or("number", "")?)
-        "transport" => .Transport(c.field("state")?.as_str()?)
+        "transport" => .Transport { state: c.field("state")?.as_str()?, reason: c.str_or("reason", "")? }
         "reg" => .Registration { state: c.field("state")?.as_str()?, code: c.field("code")?.as_u64()? }
         "level" => .Level(c.field("mic")?.as_u64()?)
         "call" => {
@@ -117,7 +117,7 @@ pub fn decode(line: [u8]) -> Event fails { std.json.Bad } {
                 speaker: c.bool_or("speaker", false)?
                 microphone: c.bool_or("microphone", false)?
             }
-            .Reply { id: c.field("id")?.as_u64()?, ok: c.field("ok")?.as_bool()?, devices: move devices, protocol: c.u64_or("protocol", 0)?, bridge }
+            .Reply { id: c.field("id")?.as_u64()?, ok: c.field("ok")?.as_bool()?, error: c.str_or("error", "")?, devices: move devices, protocol: c.u64_or("protocol", 0)?, bridge }
         }
         _ => .Invalid
     }

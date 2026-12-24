@@ -1,0 +1,406 @@
+namespace phone
+
+pub const APP_VERSION: str = "1.0.0-beta.5"
+
+pub struct OntInfo {
+    model: str = ""
+    firmware: str = ""
+    juice: str = ""
+    ims: str = ""
+    ipv6: str = ""
+}
+
+fn json_scalar(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    match v.kind()? {
+        .Str => v.as_str()?.trim()
+        .Bool => if v.as_bool()? { "yes" } else { "no" }
+        .Number => "${v.as_i64() ?? 0}"
+        _ => ""
+    }
+}
+
+pub fn parse_ont(body: str) -> Option<OntInfo> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let model = json_scalar(c, "ModelNum")?
+    let firmware = json_scalar(c, "SwVersion")?
+    let juice = json_scalar(c, "JFVVer")?
+    let ims = json_scalar(c, "JFVRegStatus")?
+    let ipv6 = json_scalar(c, "IPv6Available")?
+    if model.is_empty() && firmware.is_empty() && juice.is_empty() && ims.is_empty() && ipv6.is_empty() {
+        return .None
+    }
+    .Some(OntInfo { model: move model, firmware: move firmware, juice: move juice, ims: move ims, ipv6: move ipv6 })
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn is_alnum_dash(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45
+}
+
+fn is_word_char(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn match_ci(b: [u8], at: u64, pat: [u8]) -> bool {
+    if at + pat.len > b.len { return false }
+    for i in 0..pat.len {
+        if ascii_lower(b[at + i]) != pat[i] { return false }
+    }
+    true
+}
+
+fn match_uuid(b: [u8], at: u64) -> bool {
+    if at + 36u64 > b.len { return false }
+    if at > 0 && is_word_char(b[at - 1]) { return false }
+    if at + 36u64 < b.len && is_word_char(b[at + 36u64]) { return false }
+    for i in 0..36u64 {
+        let c = b[at + i]
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !is_hex(c) { return false }
+    }
+    true
+}
+
+fn match_mac(b: [u8], at: u64) -> bool {
+    if at + 17u64 > b.len { return false }
+    if at > 0 && is_word_char(b[at - 1]) { return false }
+    if at + 17u64 < b.len && is_word_char(b[at + 17u64]) { return false }
+    let sep = b[at + 2]
+    if sep != 58 && sep != 45 { return false }
+    for i in 0..17u64 {
+        let c = b[at + i]
+        if i % 3u64 == 2u64 {
+            if c != sep { return false }
+        } else if !is_hex(c) { return false }
+    }
+    true
+}
+
+fn match_sip_user(b: [u8], at: u64) -> Option<(u64, u64)> {
+    if at > 0 && is_word_char(b[at - 1]) { return .None }
+    let scheme_len = if match_ci(b, at, "sips:") { 5u64 }
+        else if match_ci(b, at, "sip:") { 4u64 }
+        else { return .None }
+    let j = at + scheme_len
+    if j >= b.len { return .None }
+    while j < b.len {
+        let c = b[j]
+        if c == 64 {
+            if j > at + scheme_len { return .Some((scheme_len, j + 1)) }
+            return .None
+        }
+        if c <= 32 || c == 59 || c == 62 || c == 34 || c == 39 { return .None }
+        j += 1
+    }
+    .None
+}
+
+fn match_tel(b: [u8], at: u64) -> Option<u64> {
+    if at > 0 && is_word_char(b[at - 1]) { return .None }
+    if !match_ci(b, at, "tel:") { return .None }
+    let j = at + 4
+    if j >= b.len || !(b[j] == 43 || is_digit(b[j])) { return .None }
+    j += 1
+    while j < b.len {
+        let c = b[j]
+        if is_digit(c) || c == 45 || c == 46 || c == 40 || c == 41 { j += 1 }
+        else { break }
+    }
+    .Some(j)
+}
+
+fn match_jio_domain(b: [u8], at: u64) -> Option<u64> {
+    if at > 0 && (is_word_char(b[at - 1]) || b[at - 1] == 45 || b[at - 1] == 46) { return .None }
+    let j = at
+    while j < b.len && is_alnum_dash(b[j]) { j += 1 }
+    if j == at { return .None }
+    if match_ci(b, j, ".wln.ims.jio.com") {
+        let end = j + 16u64
+        if end == b.len || !is_word_char(b[end]) { return .Some(end) }
+    } else if match_ci(b, j, ".wln.ccs.jio.com") {
+        let end = j + 16u64
+        if end == b.len || !is_word_char(b[end]) { return .Some(end) }
+    }
+    .None
+}
+
+fn match_ipv6(b: [u8], at: u64) -> Option<u64> {
+    if at > 0 && (is_word_char(b[at - 1]) || b[at - 1] == 58) { return .None }
+    if !(is_hex(b[at]) || (b[at] == 58 && at + 1 < b.len && b[at + 1] == 58)) { return .None }
+    let j = at
+    let colons = 0u64
+    let has_double = false
+    let hex_count = 0u64
+    let group_len = 0u64
+    while j < b.len {
+        let c = b[j]
+        if is_hex(c) {
+            hex_count += 1
+            group_len += 1
+            if group_len > 4 { return .None }
+            j += 1
+        } else if c == 58 {
+            colons += 1
+            if j + 1 < b.len && b[j + 1] == 58 { has_double = true }
+            group_len = 0
+            j += 1
+        } else { break }
+    }
+    if j < b.len && is_word_char(b[j]) { return .None }
+    // Require at least one hex group and either "::" (with >=2 hex chars) or >=3 colons (avoiding HH:MM:SS timestamps).
+    if hex_count >= 2 && ((has_double && colons >= 2) || colons >= 3) {
+        return .Some(j)
+    }
+    .None
+}
+
+fn is_iso_date(b: [u8], at: u64) -> bool {
+    if at + 10u64 > b.len { return false }
+    is_digit(b[at]) && is_digit(b[at+1]) && is_digit(b[at+2]) && is_digit(b[at+3]) &&
+    b[at+4] == 45 && is_digit(b[at+5]) && is_digit(b[at+6]) &&
+    b[at+7] == 45 && is_digit(b[at+8]) && is_digit(b[at+9])
+}
+
+fn match_digit_run(b: [u8], at: u64) -> Option<u64> {
+    if is_iso_date(b, at) { return .None }
+    if at > 0 && (is_word_char(b[at - 1]) || b[at - 1] == 46) { return .None }
+    let j = at
+    if b[j] == 43 {
+        if j + 1 >= b.len || !is_digit(b[j + 1]) { return .None }
+        j += 1
+    } else if !is_digit(b[j]) { return .None }
+    let digits = 0u64
+    let last_digit = j
+    while j < b.len {
+        let c = b[j]
+        if is_digit(c) {
+            digits += 1
+            last_digit = j + 1
+            j += 1
+        } else if (c == 32 || c == 45) && j + 1 < b.len && is_digit(b[j + 1]) {
+            j += 1
+        } else { break }
+    }
+    if digits >= 6u64 { return .Some(last_digit) }
+    .None
+}
+
+pub fn redact(text: str, secrets: [str]) -> str {
+    let s = text.clone()
+    for sec in secrets {
+        if sec.len() >= 4u64 && s.contains(sec) {
+            s = s.replace(sec, "<redacted>")
+        }
+    }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len + 16u64)
+    let i = 0u64
+    while i < b.len {
+        if match_sip_user(b, i) is .Some((scheme_len, end)) {
+            out.push_bytes(b[i..i + scheme_len])
+            out.push_str("<user>@")
+            i = end
+        } else if match_tel(b, i) is .Some(end) {
+            out.push_str("tel:<number>")
+            i = end
+        } else if match_uuid(b, i) {
+            out.push_str("<uuid>")
+            i += 36u64
+        } else if match_mac(b, i) {
+            out.push_str("<device-id>")
+            i += 17u64
+        } else if match_jio_domain(b, i) is .Some(end) {
+            out.push_str("<ims-domain>")
+            i = end
+        } else if match_ipv6(b, i) is .Some(end) {
+            out.push_str("<ipv6>")
+            i = end
+        } else if match_digit_run(b, i) is .Some(end) {
+            out.push_str("<number>")
+            i = end
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    out.into_str() ?? ""
+}
+
+pub struct StderrLines {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn StderrLines.feed(mut framer: StderrLines, bytes: [u8], mut out: Vec<str>) {
+    let start = 0u64
+    while start < bytes.len {
+        let end = std.bytes.find_byte(bytes, start, bytes.len, 10)
+        if end == bytes.len {
+            let avail = if framer.pending.len() >= 4096u64 { 0u64 } else { 4096u64 - framer.pending.len() }
+            let take = std.num.min(bytes.len - start, avail)
+            if take > 0 { framer.pending.push_bytes(bytes[start..start + take]) }
+            break
+        }
+        let line = if framer.pending.len() == 0 {
+            let part = bytes[start..end]
+            let take = std.num.min(part.len, 4096u64)
+            std.text.from_utf8_slice(part[0..take]) ?? ""
+        } else {
+            let avail = if framer.pending.len() >= 4096u64 { 0u64 } else { 4096u64 - framer.pending.len() }
+            let take = std.num.min(end - start, avail)
+            if take > 0 { framer.pending.push_bytes(bytes[start..start + take]) }
+            let text = framer.pending.to_str() ?? ""
+            framer.pending.clear()
+            move text
+        }
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { out.push(move trimmed) }
+        start = end + 1
+    }
+}
+
+pub fn parse_engine_log(line: str) -> (str, str) {
+    let b: [u8] = line
+    if b.len >= 2u64 && b[1] == 32 {
+        let rest = line[2..].trim()
+        if b[0] == 49 { return ("error", move rest) }
+        if b[0] == 50 { return ("warn", move rest) }
+        if b[0] == 51 { return ("info", move rest) }
+        if b[0] == 52 || b[0] == 53 { return ("debug", move rest) }
+    }
+    ("info", line.clone())
+}
+
+pub struct Log {
+    path: str = ""
+    max_bytes: u64 = 1048576
+    max_lines: u64 = 400
+    secrets: Vec<str> = []
+    lines: Vec<str> = []
+    rev: u64 = 1
+}
+
+pub fn Log.add_secret(mut log: Log, value: str) {
+    let trimmed = value.trim()
+    if trimmed.len() < 4u64 || log.secrets.contains(trimmed) { return }
+    // Keep longest secrets first so overlapping values scrub cleanly.
+    let idx = log.secrets.len()
+    for i in 0..log.secrets.len() {
+        if trimmed.len() > log.secrets[i].len() { idx = i; break }
+    }
+    let _ = try { log.secrets.insert(idx, move trimmed)?; true } catch { std.NotFound => false }
+}
+
+pub fn Log.record(mut log: Log, level: str, scope: str, msg: str) needs { std.sys.Clock, std.sys.Fs } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let clean = redact(msg, log.secrets)
+    let line = "$ts $level [$scope] $clean"
+    if log.lines.len() >= log.max_lines {
+        let _ = log.lines.remove(0) ?? ""
+    }
+    log.lines.push(line.clone())
+    log.rev += 1
+    if log.path.is_empty() { return }
+    let _ = try {
+        let cur_size = try { std.sys.Fs.stat(log.path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        if cur_size >= log.max_bytes {
+            let _ = try { std.sys.Fs.rename(log.path, "${log.path}.1")?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let fd = std.sys.Fs.open(log.path, .Append)?
+        let _ = try { std.sys.set_file_mode(fd, 384u32)?; true } catch { std.sys.IoError { .. } => false }
+        let written = try { std.sys.Fs.write_all(fd, "$line\n")?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        written
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn phase_name(p: Phase) -> str {
+    match p {
+        .Idle => "idle"
+        .Dialing => "dialing"
+        .Ringing => "ringing"
+        .Connecting => "connecting"
+        .Active => "active"
+        .Held => "held"
+    }
+}
+
+pub fn status_name(st: Status) -> str {
+    match st {
+        .Discover => "discover"
+        .Probe => "probe"
+        .Credentials => "credentials"
+        .Registering => "registering"
+        .Online => "online"
+        .Offline => "offline"
+        .Backoff => "backoff"
+    }
+}
+
+pub fn route_step_name(step: AudioStep) -> str {
+    match step {
+        .Idle => "idle"
+        .Refresh => "refresh"
+        .Opening => "opening"
+        .Playing => "playing"
+        .Failed => "failed"
+    }
+}
+
+pub fn diagnostics_report(s: State, log: Log) -> str needs { std.sys.Clock } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let inc = 0u64
+    let outc = 0u64
+    for r in s.prefs.recent {
+        if r.incoming { inc += 1 } else { outc += 1 }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("JioJoin Blood diagnostics\n")
+    out.push_str("Generated: $ts\n")
+    out.push_str("Identities (numbers, device ids, circle domains, IPv6, secrets) are redacted.\n\n")
+    out.push_str("== App ==\n")
+    out.push_str("Version: $APP_VERSION\n")
+    out.push_str("Notice: ${if s.notice.is_empty() { "-" } else { s.notice }}\n\n")
+    out.push_str("== Engine & Line ==\n")
+    out.push_str("Engine ready: ${if s.ready { "yes" } else { "no" }}\n")
+    out.push_str("Line status: ${status_name(s.line.status)} (attempts=${s.line.attempts}, deferred=${s.deferred})\n")
+    out.push_str("Call front: ${phase_name(s.front.phase)} (id=${s.front.id}, in=${s.front.incoming}, remote_held=${s.front.remote_held})\n")
+    out.push_str("Call back: ${phase_name(s.back.phase)} (id=${s.back.id}, in=${s.back.incoming})\n")
+    out.push_str("Muted: ${s.muted}  Metering: ${s.metering}\n\n")
+    out.push_str("== Router ==\n")
+    out.push_str("Gateway: ${if s.endpoint.is_empty() { "-" } else { s.endpoint }}\n")
+    out.push_str("Local IP: ${if s.local.is_empty() { "-" } else { s.local }}\n")
+    out.push_str("ONT model: ${if s.ont.model.is_empty() { "-" } else { s.ont.model }}\n")
+    out.push_str("ONT firmware: ${if s.ont.firmware.is_empty() { "-" } else { s.ont.firmware }}\n")
+    out.push_str("JUICE version: ${if s.ont.juice.is_empty() { "-" } else { s.ont.juice }}\n")
+    out.push_str("Router IMS registered: ${if s.ont.ims.is_empty() { "-" } else { s.ont.ims }}\n")
+    out.push_str("Router IPv6: ${if s.ont.ipv6.is_empty() { "-" } else { s.ont.ipv6 }}\n\n")
+    out.push_str("== Audio ==\n")
+    out.push_str("Input preference: ${if s.prefs.input.is_empty() { "System Default" } else { s.prefs.input }}\n")
+    out.push_str("Output preference: ${if s.prefs.output.is_empty() { "System Default" } else { s.prefs.output }}\n")
+    out.push_str("Route state: ${route_step_name(s.route.step)} (retry=${s.route.retry}, sw_ec=${s.route.software})\n")
+    out.push_str("Discovered devices (${s.devices.len()}):\n")
+    for d in s.devices {
+        out.push_str("  - ${d.name} (in=${d.input}, out=${d.output})\n")
+    }
+    out.push_str("\n== Call history (counts only) ==\n")
+    out.push_str("Incoming: $inc, Outgoing: $outc\n\n")
+    out.push_str("== Recent log (${log.lines.len()} lines) ==\n")
+    for line in log.lines {
+        out.push_str(line)
+        out.push_byte(10)
+    }
+    redact(out.into_str() ?? "", log.secrets)
+}

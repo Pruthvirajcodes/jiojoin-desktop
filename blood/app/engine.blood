@@ -13,9 +13,23 @@ struct Session {
     events: Vec<phone.Event> = Vec.with_capacity(16)
     frames: phone.Frames = phone.Frames {}
     bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    err_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    err_lines: phone.StderrLines = phone.StderrLines {}
+    err_out: Vec<str> = Vec.with_capacity(16)
     tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
     tx_queue: Vec<phone.Command> = Vec.with_capacity(8)
     deadline: u64 = 0
+}
+
+fn log_event(mut s: phone.State, mut log: phone.Log, level: str, scope: str, msg: str)
+    needs { std.sys.Clock, std.sys.Fs } {
+    log.record(level, scope, msg)
+    if s.log_preview.len() >= 80u64 {
+        let _ = s.log_preview.remove(0) ?? ""
+    }
+    let last = log.lines.len()
+    if last > 0 { s.log_preview.push(log.lines[last - 1].clone()) }
+    s.log_rev = log.rev
 }
 
 fn start(mut children: Vec<std.sys.IoChild>) -> bool needs { std.sys.Process, std.os.Libc } {
@@ -23,7 +37,6 @@ fn start(mut children: Vec<std.sys.IoChild>) -> bool needs { std.sys.Process, st
     let parent = std.path.parent(own) ?? return false
     let program = std.path.join(parent, "jiojoin-engine")
     let opts = std.sys.SpawnOptions.piped()
-    opts.stderr = .Null
     let child = try { std.sys.spawn_io(std.sys.command(program), opts)? } catch { std.sys.IoError { .. } => return false }
     children.push_linear(move child)
     true
@@ -62,24 +75,52 @@ fn send(mut session: Session, mut child: std.sys.IoChild, s: phone.State, cmd: p
     true
 }
 
-fn reply(mut s: phone.State, mut session: Session, move e: phone.Event) -> bool needs { std.sys.Stdio } {
+fn reply(mut s: phone.State, mut session: Session, mut log: phone.Log, move e: phone.Event) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     match move e {
-        .Ready => s.queued.push(.Hello)
-        .Fatal | .Invalid => { s.notice = "Engine protocol error"; return false }
-        .Changed => { phone.check_route(mut s); s.queued.push(.Devices) }
-        .AudioError => {
+        .Ready => {
+            log_event(mut s, mut log, "info", "engine", "engine ready (protocol 1)")
+            s.queued.push(.Hello)
+        }
+        .Fatal(err) => {
+            let detail = if err.is_empty() { "fatal engine error" } else { err }
+            log_event(mut s, mut log, "error", "engine", "fatal: $detail")
+            s.notice = "Engine protocol error"
+            return false
+        }
+        .Invalid => {
+            log_event(mut s, mut log, "error", "engine", "invalid protocol frame")
+            s.notice = "Engine protocol error"
+            return false
+        }
+        .Changed => {
+            log_event(mut s, mut log, "info", "audio", "devices changed; refreshing inventory")
+            phone.check_route(mut s)
+            s.queued.push(.Devices)
+        }
+        .AudioError(err) => {
+            let detail = if err.is_empty() { "audio device error" } else { err }
+            log_event(mut s, mut log, "warn", "audio", "audioError: $detail")
             s.notice = "Check your audio devices"
             if s.front.phase == .Active && s.check_audio_at == 0 && s.route.step != .Failed { s.check_audio_at = s.now + 500000000 }
         }
         .Busy(number) => {
+            log_event(mut s, mut log, "info", "call", "incoming call rejected busy (already in two calls)")
             phone.record(mut s, phone.Slot { phase: .Ringing, number: move number, incoming: true })
         }
         .Level(level) => s.level = std.num.min(level, 255)
         .Call(d) => {
+            let dir = if d.incoming { "in" } else { "out" }
+            let phase = phone.phase_name(d.phase)
+            log_event(mut s, mut log, "info", "call", "call ${d.id} dir=$dir phase=$phase secondary=${d.secondary} muted=${d.muted} remote_held=${d.remote_held}")
             phone.route_event(mut s, move d)
-            if s.deferred && !phone.has_dialog(s) { return false }
+            if s.deferred && !phone.has_dialog(s) {
+                log_event(mut s, mut log, "info", "line", "deferred reconnect now active after call ended")
+                return false
+            }
         }
-        .Transport(state) => {
+        .Transport { state, reason } => {
+            let suffix = if reason.is_empty() { "" } else { " ($reason)" }
+            log_event(mut s, mut log, if state == "connected" { "info" } else { "warn" }, "line", "transport $state$suffix")
             if state == "disconnected" || state == "rejected" {
                 s.notice = "Line disconnected"
                 return phone.disconnected(mut s)
@@ -91,33 +132,61 @@ fn reply(mut s: phone.State, mut session: Session, move e: phone.Event) -> bool 
                 s.line = phone.advance(s.line, .Registered) ?? s.line
                 session.deadline = 0
                 s.notice = ""
+                log_event(mut s, mut log, "info", "line", "SIP registration 200 OK")
                 std.sys.Stdio.eprintln("SIP registration 200 OK")
             } else if state == "failed" || state == "unregistered" {
+                log_event(mut s, mut log, "warn", "line", "SIP registration $state ($code)")
                 s.notice = "Registration failed ($code)"
                 return phone.disconnected(mut s)
+            } else {
+                log_event(mut s, mut log, "info", "line", "SIP registration $state ($code)")
             }
         }
-        .Reply { id, ok, devices, protocol, bridge } => {
-            let .Some(req) = session.pending.remove(id) else { s.notice = "Unexpected engine reply"; return false }
+        .Reply { id, ok, error, devices, protocol, bridge } => {
+            let .Some(req) = session.pending.remove(id) else {
+                log_event(mut s, mut log, "error", "engine", "unexpected engine reply id=$id")
+                s.notice = "Unexpected engine reply"
+                return false
+            }
             if !ok {
+                let detail = if error.is_empty() { "rejected" } else { error }
+                log_event(mut s, mut log, "warn", "engine", "command id=$id rejected: $detail")
                 s.notice = "Engine rejected the request"
                 if req.kind is .Dial { s.pending_dial = false }
                 if req.kind is .Register || req.kind is .Hello { return false }
             } else {
                 match req.kind {
                     .Hello => {
-                        if protocol != 1 { return false }
+                        if protocol != 1 {
+                            log_event(mut s, mut log, "error", "engine", "unsupported protocol $protocol")
+                            return false
+                        }
+                        log_event(mut s, mut log, "info", "engine", "handshake ok (protocol $protocol)")
                         s.ready = true
                         session.deadline = 0
                         s.queued.push(.Select)
                         s.queued.push(.Devices)
                     }
                     .Devices => {
+                        let summary = std.bytes.Bytes.with_capacity(128)
+                        summary.push_str("audio devices (${devices.len()}): ")
+                        for i in 0..devices.len() {
+                            if i > 0 { summary.push_str(", ") }
+                            summary.push_str(devices[i].name)
+                        }
+                        log_event(mut s, mut log, "info", "audio", summary.into_str() ?? "audio devices ${devices.len()}")
                         std.sys.Stdio.eprintln("Audio devices ${devices.len()}")
                         s.devices = move devices
                     }
-                    .Bridge => phone.bridge_result(mut s, bridge_ready(bridge))
-                    .Mute(value) => s.muted = value
+                    .Bridge => {
+                        let ok_bridge = bridge_ready(bridge)
+                        log_event(mut s, mut log, if ok_bridge { "info" } else { "warn" }, "audio", "bridge check active=${bridge.active} speaker=${bridge.speaker} mic=${bridge.microphone}")
+                        phone.bridge_result(mut s, ok_bridge)
+                    }
+                    .Mute(value) => {
+                        log_event(mut s, mut log, "info", "audio", "mute=$value")
+                        s.muted = value
+                    }
                     _ => {}
                 }
             }
@@ -126,12 +195,41 @@ fn reply(mut s: phone.State, mut session: Session, move e: phone.Event) -> bool 
     true
 }
 
-fn pump(mut s: phone.State, mut session: Session, mut child: std.sys.IoChild) -> bool needs { std.sys.Stdio } {
-    if session.deadline != 0 && s.now > session.deadline { s.notice = "Engine timed out"; return false }
+fn drain_stderr(mut s: phone.State, mut session: Session, mut log: phone.Log, mut child: std.sys.IoChild)
+    needs { std.sys.Clock, std.sys.Fs } {
+    for _i in 0..8u64 {
+        session.err_bytes.clear()
+        let count = try { child.read_stderr_within(mut session.err_bytes, 0)? } catch {
+            std.sys.IoError { .. } => break
+        }
+        if count == 0 { break }
+        session.err_lines.feed(session.err_bytes.view_of(), mut session.err_out)
+    }
+    if !session.err_out.is_empty() {
+        for i in 0..session.err_out.len() {
+            let (level, msg) = phone.parse_engine_log(session.err_out[i])
+            log_event(mut s, mut log, level, "engine", msg)
+            session.revision += 1
+        }
+        session.err_out.clear()
+    }
+}
+
+fn pump(mut s: phone.State, mut session: Session, mut log: phone.Log, mut child: std.sys.IoChild) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    drain_stderr(mut s, mut session, mut log, mut child)
+    if session.deadline != 0 && s.now > session.deadline {
+        log_event(mut s, mut log, "warn", "engine", "session deadline exceeded")
+        s.notice = "Engine timed out"
+        return false
+    }
     if !session.pending.is_empty() {
         let expired = false
         session.pending.for_each(|_k, req| { if s.now > req.deadline { expired = true } })
-        if expired { s.notice = "No engine reply"; return false }
+        if expired {
+            log_event(mut s, mut log, "warn", "engine", "pending engine command timed out")
+            s.notice = "No engine reply"
+            return false
+        }
     }
     for _i in 0..8u64 {
         session.bytes.clear()
@@ -150,7 +248,7 @@ fn pump(mut s: phone.State, mut session: Session, mut child: std.sys.IoChild) ->
             if !s.metering || clamped == s.level { continue }
         }
         session.revision += 1
-        if !reply(mut s, mut session, move e) { return false }
+        if !reply(mut s, mut session, mut log, move e) { return false }
     }
     if s.check_audio_at != 0 && s.now >= s.check_audio_at {
         s.queued.push(.AudioStatus)
@@ -159,7 +257,11 @@ fn pump(mut s: phone.State, mut session: Session, mut child: std.sys.IoChild) ->
     if !s.queued.is_empty() {
         let cmds = std.mem.replace(mut s.queued, std.mem.take(mut session.tx_queue))
         let ok = for cmd in cmds {
-            if !send(mut session, mut child, s, cmd) { s.notice = "Engine write failed"; break false }
+            if !send(mut session, mut child, s, cmd) {
+                log_event(mut s, mut log, "error", "engine", "engine write failed")
+                s.notice = "Engine write failed"
+                break false
+            }
         } else { true }
         cmds.clear()
         session.tx_queue = move cmds

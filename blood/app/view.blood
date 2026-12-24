@@ -80,6 +80,53 @@ fn incoming(mut v: ui.View<Msg>, slot: phone.Slot) {
     }
 }
 
+fn diag_panel(s: phone.State, mut v: ui.View<Msg>) {
+    let title = v.style(text_style(16.0, TEXT, ui.FACE_SEMIBOLD))
+    let muted = v.style(text_style(12.0, SECONDARY, ui.FACE_MEDIUM))
+    let bright = v.style(text_style(12.0, TEXT, ui.FACE_MEDIUM))
+    let log_style = v.style(text_style(11.0, SECONDARY, ui.FACE_REGULAR))
+    let info = v.style(text_style(12.0, DETAIL, ui.FACE_MEDIUM))
+    let btn = v.style(ui.Style {
+        color: .Some(ink(TEXT)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        bg: .Some(ink(SURFACE)), hover_bg: .Some(ink(0x1e1e1e)), border: .Some(ink(BORDER)), border_w: 1.0, radius: 6.0
+    })
+    let card = v.style(ui.Style {
+        bg: .Some(ink(SURFACE)), border: .Some(ink(BORDER)), border_w: 1.0, radius: 7.0
+        pad: ui.Insets.all(12.0)
+    })
+    v.col("diag", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets { left: 20.0, right: 20.0, top: 38.0, bottom: 20.0, specified: true } }) }) { mut v =>
+        v.row("diag_head", ui.Box { align: .Center, h: .Fixed(28.0), gap: 8.0 }) { mut v =>
+            v.text("title", "Diagnostics", title)
+            v.text("ver", "v${phone.APP_VERSION}", muted)
+            v.space()
+            v.button_box("close_diag", "Close", .Fixed(64.0), .Fixed(26.0), btn, .DiagToggle)
+        }
+        v.col("summary", ui.Box { style: card, gap: 4.0 }) { mut v =>
+            let router_str = if s.endpoint.is_empty() { "-" } else { "${s.endpoint} (${s.local})" }
+            let ont_str = if s.ont.juice.is_empty() { "-" } else { "${s.ont.model} · JUICE ${s.ont.juice} · IMS ${s.ont.ims}" }
+            v.text("l1", "Line: ${phone.status_name(s.line.status)} · Engine: ${if s.ready { "ready" } else { "starting" }} · Devices: ${s.devices.len()}", bright)
+            v.text("l2", "Router: $router_str · Route: ${phone.route_step_name(s.route.step)}", muted)
+            v.text("l3", "ONT: $ont_str", muted)
+        }
+        v.row("diag_actions", ui.Box { gap: 8.0, h: .Fixed(30.0) }) { mut v =>
+            v.button_box("reveal_log", "Reveal log", .Fill, .Fixed(30.0), btn, .RevealLog)
+            v.button_box("export_diag", "Save report", .Fill, .Fixed(30.0), btn, .ExportDiag)
+        }
+        if !s.diag_status.is_empty() { v.text("diag_status", s.diag_status, info) }
+        rule(mut v, "diag_rule")
+        v.scroll("diag_scroll", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            v.col_rev("diag_logs", s.log_rev, ui.Box { gap: 3.0 }) { mut v =>
+                let count = s.log_preview.len()
+                if count == 0 { v.text("empty", "No log entries yet", muted) }
+                for i in 0..count {
+                    let idx = count - 1 - i
+                    v.text_box("log$idx", s.log_preview[idx], .Fill, .Hug, log_style)
+                }
+            }
+        }
+    }
+}
+
 fn draw(_id: u8, s: phone.State, mut v: ui.View<Msg>) {
     draw_window(s, mut v)
 }
@@ -91,7 +138,7 @@ fn draw_window(s: phone.State, mut v: ui.View<Msg>) {
     let muted = v.style(text_style(13.0, SECONDARY, ui.FACE_MEDIUM))
     let bright = v.style(text_style(14.0, TEXT, ui.FACE_MEDIUM))
     let online = s.line.status == .Online && !s.deferred
-    if s.front.phase == .Idle || s.front.phase == .Active {
+    if !s.show_diag && (s.front.phase == .Idle || s.front.phase == .Active) {
         for key in DIAL_LABELS {
             v.key(.Char { ch: key.byte(0).to_u32() }, ui.Mods {}, .Digit(key.clone()))
         }
@@ -156,9 +203,19 @@ fn draw_window(s: phone.State, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            rule(mut v, "diag_sep")
+            let diag_row = v.style(ui.Style { bg: .Some(ink(if s.show_diag { SURFACE } else { CANVAS })), hover_bg: .Some(ink(0x161616)), radius: 5.0 })
+            v.row("diag_btn", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: diag_row }) { mut v =>
+                v.on_click(.DiagToggle)
+                symbol(mut v, "icon", "doc.text", 14.0, if s.show_diag { DETAIL } else { SECONDARY })
+                v.text("label", "Diagnostics", if s.show_diag { detail } else { muted })
+            }
         }
         v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BORDER)) }) })
         v.col("body", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if s.show_diag {
+                diag_panel(s, mut v)
+            } else {
             v.col("phone", ui.Box { w: .Fixed(320.0), gap: if s.front.phase == .Active { 10.0 } else { 14.0 } }) { mut v =>
                 if s.back.phase == .Ringing {
                     v.text("waiting", "Call waiting", detail)
@@ -211,6 +268,7 @@ fn draw_window(s: phone.State, mut v: ui.View<Msg>) {
                 if s.front.phase == .Idle {
                     action(mut v, "call", if s.pending_dial { "Calling…" } else { "Call" }, if online && !s.pending_dial { ACCENT } else { 0x1e1e1e }, .Call)
                 }
+            }
             }
         }
     }
