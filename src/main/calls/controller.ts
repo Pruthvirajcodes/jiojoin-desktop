@@ -33,7 +33,7 @@ const STATE_MAP: Record<EngineCallEvent["state"], CallState> = {
   ended: "ended",
 };
 
-/** Owns the one call the app can have at a time, and writes its history entry. */
+/** Tracks both engine slots by identity and records each completed call once. */
 export class CallsController {
   private call: CallInfo | null = null;
   /** The engine's id for the current call, so commands can't land on a different one. */
@@ -157,13 +157,7 @@ export class CallsController {
     }
     try {
       await this.deps.backend.engine.request("answer", { callId });
-      // Mirror the engine's slot swap locally so controls immediately target the answered call.
-      const prevPrimary = this.call;
-      const prevPrimaryId = this.engineCallId;
-      this.engineCallId = callId;
-      this.secondaryEngineCallId = prevPrimaryId;
-      this.setCall({ ...waiting, state: "connecting" });
-      this.setSecondary(prevPrimary ? { ...prevPrimary, held: true } : null);
+      if (this.secondary?.id === waiting.id) this.promote("connecting");
       return { ok: true };
     } catch (error) {
       log.warn("call", `answer secondary failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -173,10 +167,11 @@ export class CallsController {
 
   async declineSecondary(): Promise<void> {
     if (!this.secondary || this.secondaryEngineCallId === null) return;
+    const target = this.secondary.id;
     this.secondaryEndedByUser = true;
     const callId = this.secondaryEngineCallId;
     await this.deps.backend.engine.request("hangup", { callId }).catch(() => {
-      this.finishSecondary({ text: "Call declined", failed: false });
+      if (this.secondary?.id === target) this.finishSecondary({ text: "Call declined", failed: false });
     });
   }
 
@@ -184,19 +179,30 @@ export class CallsController {
     if (!this.call || !this.secondary || this.secondary.state === "incoming") {
       return { ok: false, error: "No held call to swap." };
     }
+    const target = this.secondary.id;
     try {
       await this.deps.backend.engine.request("swap");
-      const prevPrimary = this.call;
-      const prevPrimaryId = this.engineCallId;
-      this.engineCallId = this.secondaryEngineCallId;
-      this.secondaryEngineCallId = prevPrimaryId;
-      this.setCall({ ...this.secondary, held: false });
-      this.setSecondary({ ...prevPrimary, held: true });
+      if (this.secondary?.id === target) this.promote("active");
       return { ok: true };
     } catch (error) {
       log.warn("call", `swap failed: ${error instanceof Error ? error.message : String(error)}`);
       return { ok: false, error: "Couldn't swap calls." };
     }
+  }
+
+  // The slot change can arrive via either call's event before the RPC reply.
+  // Exchange identities, timers and history flags together, exactly once.
+  private promote(state: CallState): void {
+    if (!this.secondary) return;
+    if (this.clearTimer) clearTimeout(this.clearTimer);
+    this.clearTimer = null;
+    const previous = this.call?.state === "ended" ? null : this.call;
+    this.call = { ...this.secondary, state, held: false, muted: previous?.muted ?? this.secondary.muted };
+    this.secondary = previous && { ...previous, held: true };
+    [this.engineCallId, this.secondaryEngineCallId] = [this.secondaryEngineCallId, this.engineCallId];
+    [this.endedByUser, this.secondaryEndedByUser] = [this.secondaryEndedByUser, this.endedByUser];
+    this.deps.store.update({ call: this.call, secondaryCall: this.secondary });
+    if (!previous && state === "incoming") this.deps.onIncoming(this.call);
   }
 
   /** Shows why an action failed on the call screen and returns it to the caller. */
@@ -220,7 +226,12 @@ export class CallsController {
   async setMuted(muted: boolean): Promise<void> {
     if (!this.call || !this.active) return;
     const id = this.call.id;
-    await this.deps.backend.engine.request("mute", { on: muted }).catch(() => {});
+    try {
+      await this.deps.backend.engine.request("mute", { on: muted });
+    } catch {
+      if (this.call?.id === id) this.notice("Couldn’t change microphone mute.");
+      return;
+    }
     if (this.call?.id === id) this.setCall({ ...this.call, muted });
   }
 
@@ -262,20 +273,10 @@ export class CallsController {
     }
     if (event.event !== "call") return;
 
-    // Engine promoted the secondary call into the primary slot after the primary ended.
-    if (!event.secondary && this.secondary && this.secondaryEngineCallId === event.callId) {
-      const promoted = this.secondary;
-      this.secondary = null;
-      this.secondaryEngineCallId = null;
-      this.deps.store.update({ secondaryCall: null });
-      this.engineCallId = event.callId;
-      this.setCall({
-        ...promoted,
-        state: STATE_MAP[event.state],
-        held: event.held,
-        remoteHeld: event.remoteHeld,
-      });
-      return;
+    if (this.secondary && !event.secondary && this.secondaryEngineCallId === event.callId) {
+      this.promote(this.secondary.state);
+    } else if (this.secondary && event.secondary && this.engineCallId === event.callId) {
+      this.promote(this.secondary.state === "incoming" ? "connecting" : "active");
     }
 
     // Route secondary (call-waiting / held) call events cleanly without disturbing the primary call.
@@ -370,6 +371,7 @@ export class CallsController {
       });
       return;
     }
+    if (event.callId !== this.secondaryEngineCallId) return;
     if (event.state === "ended") {
       if (this.secondary.answeredAt) {
         this.finishSecondary({ text: "Call ended", failed: false });

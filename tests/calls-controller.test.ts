@@ -316,3 +316,20 @@ describe("CallsController incoming pickup", () => {
     expect(f.store.get().call).toMatchObject({ name: "Caller 2", state: "active", held: true });
   });
 });
+
+it("keeps both identities when engine promotion precedes the answer reply", async () => {
+  const f = makeFixture();
+  const first = { event: "call", state: "active", direction: "in", number: "100", name: "One",
+    callId: 1, code: 200, reason: "", muted: false, held: false, remoteHeld: false } as const;
+  const second = { ...first, callId: 2, name: "Two", number: "200" };
+  f.emit(first);
+  f.emit({ ...second, state: "incoming", secondary: true, waiting: true });
+  const reply = f.controller.answerSecondary();
+  f.emit(second);
+  f.emit({ ...first, secondary: true, held: true });
+  await reply;
+  expect(f.store.get().call).toMatchObject({ name: "Two", state: "active" });
+  expect(f.store.get().secondaryCall).toMatchObject({ name: "One", held: true });
+  await f.controller.declineSecondary();
+  expect(f.requests.at(-1)?.params).toEqual({ callId: 1 });
+});

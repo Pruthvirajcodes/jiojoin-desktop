@@ -90,6 +90,7 @@ export class LineController {
   handleEngineEvent(event: EngineEvent): void {
     if (event.event === "reg") {
       if (event.state === "registered") {
+        log.info("line", `registered: ${event.code} ${event.reason}`);
         this.clearDeadline();
         this.pendingFailure = null;
         this.dispatch({ type: "registered" });
@@ -218,6 +219,7 @@ export class LineController {
         .catch((err) => {
           log.warn("line", `couldn't apply saved audio devices: ${err instanceof Error ? err.message : String(err)}`);
         });
+      if (stale()) return;
       // The gateway holds a LAN registration until its own upstream one is up.
       // Armed before the request: the engine's "registered" event can be
       // handled before this await resumes, and must find the timer to clear.
