@@ -1,0 +1,46 @@
+namespace jio
+
+enum Msg {
+    Digit(str), Edit(str), Recall { index: u64, revision: u64 }, Backspace, Call, Answer(u64), End(u64),
+    Mute, Hold, Swap, Picker(u8), Select(str), Retry
+}
+
+fn update(mut s: phone.State, move m: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move m {
+        .Digit(key) => {
+            if s.front.phase == .Active { s.queued.push(.Dtmf { id: s.front.id, digit: move key }) }
+            else if s.front.phase == .Idle && s.input.len() < 20 { s.input.push(key) }
+        }
+        .Recall { index, revision } => {
+            if s.front.phase == .Idle && s.recent_rev == revision && index < s.prefs.recent.len() {
+                s.input = s.prefs.recent[index].number.clone()
+                s.notice = ""
+            }
+        }
+        .Edit(text) => if s.front.phase == .Idle { s.input = move text; s.notice = "" }
+        .Backspace => if !s.input.is_empty() { s.input = s.input[0..s.input.floor_char_boundary(s.input.len()-1)].clone() }
+        .Call => {
+            if s.line.status != .Online || !phone.controls(s, .Dial) || s.pending_dial { return }
+            if phone.dial_string(s.input).is_empty() { s.notice = "Enter a valid number"; return }
+            s.pending_dial = true
+            s.queued.push(.Dial(s.input.clone()))
+        }
+        .Answer(id) => if phone.controls(s, .Accept) && ((id == s.front.id && s.front.incoming) || id == s.back.id) { s.queued.push(.Answer(id)) }
+        .End(id) => s.queued.push(.Hangup(id))
+        .Mute => s.queued.push(.Mute(!s.muted))
+        .Hold => if phone.controls(s, .Hold) || phone.controls(s, .Resume) { s.queued.push(.Hold { id: s.front.id, on: s.front.phase != .Held }) }
+        .Swap => if phone.controls(s, .Swap) { s.queued.push(.Swap) }
+        .Picker(which) => {
+            s.picker = if s.picker == which { 0 } else { which }
+            if s.picker != 0 { s.queued.push(.Devices) }
+        }
+        .Select(name) => {
+            if s.picker == 1 { s.prefs.input = move name } else { s.prefs.output = move name }
+            s.picker = 0
+            s.dirty = true
+            phone.check_route(mut s)
+            s.queued.push(.Select)
+        }
+        .Retry => s.retry_at = 0
+    }
+}

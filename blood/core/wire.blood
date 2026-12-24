@@ -1,0 +1,226 @@
+namespace phone
+
+@derive(std.Json, Eq)
+pub struct Recent { number: str, incoming: bool, seconds: u64 }
+
+@derive(std.Json, Eq)
+pub struct Saved {
+    input: str = ""
+    output: str = ""
+    recent: Vec<Recent> = []
+}
+
+pub fn save(path: str, data: Saved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.json.encode(data))?
+}
+
+pub fn load(path: str) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return Saved {} }
+    std.json.decode<Saved>(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn dial_string(raw: str) -> str {
+    let digits: [u8; 20] = [0; 20]
+    let used = 0u64
+    let bytes: [u8] = raw.trim()
+    for b in bytes {
+        if b == 32 || b == 45 || b == 40 || b == 41 { continue }
+        if used == 20 || !(b >= 48 && b <= 57 || b == 35 || b == 42 || used == 0 && b == 43) { return "" }
+        digits[used] = b
+        used += 1
+    }
+    let n = std.text.from_utf8_slice(digits[0..used]) ?? ""
+    if n.contains("*") || n.contains("#") { return if n.starts_with("+") { "" } else { move n } }
+    if n.starts_with("+91") || n.starts_with("0091") {
+        let start = if n.starts_with("+") { 3u64 } else { 4u64 }
+        return if n.len() == start + 10 { "0${n[start..]}" } else { "" }
+    }
+    if n.starts_with("+") { return if n.len() >= 8 { "00${n[1..]}" } else { "" } }
+    if n.starts_with("0") { return if n.len() >= 9 { move n } else { "" } }
+    if n.starts_with("91") && n.len() == 12 { return "0${n[2..]}" }
+    if n.len() == 10 && !n.starts_with("1") { return "0$n" }
+    if n.len() >= 3 { move n } else { "" }
+}
+
+pub struct Device { name: str, input: bool, output: bool }
+pub struct Dialog {
+    id: u64
+    number: str
+    incoming: bool
+    phase: Phase
+    muted: bool
+    secondary: bool
+    remote_held: bool = false
+}
+
+@derive(Copy)
+pub struct Bridge { active: bool, speaker: bool, microphone: bool }
+
+pub fn Bridge.healthy(b: Bridge) -> bool { b.active && b.speaker && b.microphone }
+
+pub enum Event {
+    Ready, Fatal, Changed, AudioError, Busy(str)
+    Registration { state: str, code: u64 }
+    Transport(str)
+    Level(u64)
+    Call(Dialog)
+    Reply { id: u64, ok: bool, devices: Vec<Device>, protocol: u64, bridge: Bridge }
+    Invalid
+}
+
+pub fn decode(line: [u8]) -> Event fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    // The meter is the only high-rate event. Borrow its tag from the JSON.
+    let tag = c.opt_str_raw("event")?
+    if tag is .Some(raw) && std.bytes.eq(raw, "level") {
+        return .Level(c.field("mic")?.as_u64()?)
+    }
+    match c.str_or("event", "")? {
+        "ready" => if c.u64_or("protocol", 0)? == 1 { .Ready } else { .Invalid }
+        "fatal" => .Fatal
+        "devicesChanged" => .Changed
+        "audioError" => .AudioError
+        "busyReject" => .Busy(c.str_or("number", "")?)
+        "transport" => .Transport(c.field("state")?.as_str()?)
+        "reg" => .Registration { state: c.field("state")?.as_str()?, code: c.field("code")?.as_u64()? }
+        "level" => .Level(c.field("mic")?.as_u64()?)
+        "call" => {
+            let phase: Phase = match c.field("state")?.as_str()? {
+                "calling" => .Dialing
+                "incoming" => .Ringing
+                "ringing" => .Dialing
+                "connecting" => .Connecting
+                "active" => if c.bool_or("held", false)? { .Held } else { .Active }
+                "ended" => .Idle
+                _ => return .Invalid
+            }
+            .Call(Dialog {
+                id: c.field("callId")?.as_u64()?
+                number: c.str_or("number", "")?
+                incoming: c.field("direction")?.as_str()? == "in"
+                phase
+                muted: c.bool_or("muted", false)?
+                remote_held: c.bool_or("remoteHeld", false)?
+                secondary: c.bool_or("secondary", false)?
+            })
+        }
+        "" => {
+            let devices: Vec<Device> = []
+            if c.opt_field("devices")? is .Some(array) {
+                let items = array
+                while items.next_elem()? is .Some(d) {
+                    devices.push(Device { name: d.field("name")?.as_str()?, input: d.u64_or("inputs", 0)? > 0, output: d.u64_or("outputs", 0)? > 0 })
+                }
+            }
+            let bridge = Bridge {
+                active: c.bool_or("active", false)?
+                speaker: c.bool_or("speaker", false)?
+                microphone: c.bool_or("microphone", false)?
+            }
+            .Reply { id: c.field("id")?.as_u64()?, ok: c.field("ok")?.as_bool()?, devices: move devices, protocol: c.u64_or("protocol", 0)?, bridge }
+        }
+        _ => .Invalid
+    }
+}
+
+pub enum Command {
+    Hello, Devices, AudioStatus, Select, Register(str), Dial(str), Answer(u64), Hangup(u64),
+    Hold { id: u64, on: bool }, Mute(bool), Swap, Dtmf { id: u64, digit: str }, Meter(bool)
+}
+
+pub fn encode_into(id: u64, cmd: Command, prefs: Saved, domain: str, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let opts = std.json.PutStrOptions {}
+    out.push_str(r#"{"id":"#)
+    out.push_u64(id)
+    out.push_byte(44)
+    match cmd {
+        .Hello => out.push_str(r#""cmd":"hello""#)
+        .Devices => out.push_str(r#""cmd":"devices""#)
+        .AudioStatus => out.push_str(r#""cmd":"audioStatus""#)
+        .Select => {
+            out.push_str(r#""cmd":"setDevices","input":"#)
+            std.json.push_str_with(mut out, prefs.input, opts)
+            out.push_str(r#","output":"#)
+            std.json.push_str_with(mut out, prefs.output, opts)
+        }
+        .Register(fields) => {
+            out.push_str(r#""cmd":"register","#)
+            out.push_str(fields)
+        }
+        .Dial(raw) => {
+            let n = dial_string(raw)
+            if n.is_empty() || !valid_domain(domain) {
+                out.clear()
+                return false
+            }
+            out.push_str(r#""cmd":"dial","uri":"sip:"#)
+            let nb: [u8] = n
+            for i in 0..nb.len {
+                if nb[i] == 35 { out.push_str("%23") }
+                else { out.push_byte(nb[i]) }
+            }
+            out.push_byte(64)
+            out.push_str(domain)
+            out.push_str(";phone-context=")
+            out.push_str(domain)
+            out.push_str(r#";user=phone","number":""#)
+            out.push_str(n)
+            out.push_byte(34)
+        }
+        .Answer(cid) => {
+            out.push_str(r#""cmd":"answer","callId":"#)
+            out.push_u64(cid)
+        }
+        .Hangup(cid) => {
+            out.push_str(r#""cmd":"hangup","callId":"#)
+            out.push_u64(cid)
+        }
+        .Hold { id: cid, on } => {
+            out.push_str(r#""cmd":"hold","callId":"#)
+            out.push_u64(cid)
+            out.push_str(if on { r#","on":true"# } else { r#","on":false"# })
+        }
+        .Mute(on) => out.push_str(if on { r#""cmd":"mute","on":true"# } else { r#""cmd":"mute","on":false"# })
+        .Swap => out.push_str(r#""cmd":"swap""#)
+        .Dtmf { id: cid, digit } => {
+            out.push_str(r#""cmd":"dtmf","callId":"#)
+            out.push_u64(cid)
+            out.push_str(r#","digits":"#)
+            std.json.push_str_with(mut out, digit, opts)
+        }
+        .Meter(on) => out.push_str(if on { r#""cmd":"meter","on":true"# } else { r#""cmd":"meter","on":false"# })
+    }
+    out.push_str("}\n")
+    true
+}
+
+pub fn encode(id: u64, cmd: Command, prefs: Saved, domain: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if !encode_into(id, cmd, prefs, domain, mut out) { return "" }
+    out.into_str() ?? ""
+}
+
+pub struct Frames { pending: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn Frames.feed(mut frame: Frames, bytes: [u8], mut events: Vec<Event>) -> bool {
+    let start = 0u64
+    while start < bytes.len {
+        let end = std.bytes.find_byte(bytes, start, bytes.len, 10)
+        if end - start > 65536 - frame.pending.len() { return false }
+        let part = bytes[start..end]
+        if end == bytes.len {
+            frame.pending.push_bytes(part)
+            break
+        }
+        if frame.pending.len() == 0 {
+            events.push(decode(part) ?? .Invalid)
+        } else {
+            frame.pending.push_bytes(part)
+            events.push(decode(frame.pending.view_of()) ?? .Invalid)
+            frame.pending.clear()
+        }
+        start = end + 1
+    }
+    true
+}

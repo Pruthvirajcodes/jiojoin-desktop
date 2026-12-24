@@ -1,0 +1,29 @@
+namespace phone
+
+// One real frame shape. Keep buffers warm like the engine pump.
+pub fn bench_meter(mut b: std.perf.Bencher) -> u64 {
+    let frames = Frames {}
+    let events: Vec<Event> = []
+    let checksum = 0u64
+    let bytes: [u8] = "{\"event\":\"level\",\"mic\":42}\n"
+    while b.step() {
+        if !frames.feed(bytes, mut events) { return 0 }
+        if events[0] is .Level(value) { checksum = checksum.wrapping_add(value) }
+        events.clear()
+    }
+    checksum
+}
+
+pub fn bench_dial_string(mut b: std.perf.Bencher) -> u64 {
+    let sum = 0u64
+    while b.step() { sum += dial_string("+91 (98765) 43210").len() }
+    sum
+}
+
+pub fn bench_gateway(mut b: std.perf.Bencher) -> u64 {
+    let sum = 0u64
+    while b.step() {
+        if private_ip("192.168.31.1") && valid_id("AA:BB:CC:DD:EE:FF") { sum += 1 }
+    }
+    sum
+}

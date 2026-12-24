@@ -7,6 +7,7 @@ const shared = resolve(import.meta.dirname, "src/shared");
 
 export default defineConfig({
   main: {
+    define: { __BLOOD_SHA256__: JSON.stringify(process.env.JIOJOIN_BLOOD_SHA256 ?? "") },
     resolve: { alias: { "@shared": shared } },
   },
   preload: {

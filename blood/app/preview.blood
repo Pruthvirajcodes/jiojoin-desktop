@@ -1,0 +1,39 @@
+namespace jio
+
+// This mode never invokes process, router, filesystem,
+// credential or notification services. All numbers are fixtures.
+fn simulate(mut s: phone.State, id: u64, secondary: bool, phase: phone.Phase) {
+    phone.route_event(mut s, phone.Dialog {
+        id, secondary, phase, incoming: true, muted: s.muted
+        number: if id == 0 { "Test line A" } else { "Test line B" }
+    })
+}
+
+fn preview() -> u8 needs { ui.WindowHost, std.sys.Clock } {
+    let s = phone.State { now: std.sys.Clock.now(), line: phone.Line { status: .Offline }, level: 93 }
+    simulate(mut s, 0, false, .Active)
+    simulate(mut s, 1, true, .Ringing)
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(100)
+    while r.next(mut s, shell, draw, update) {
+        let previous = phone.elapsed(s.front, s.now)
+        s.now = std.sys.Clock.now()
+        let batch = std.mem.replace(mut s.queued, [])
+        for cmd in batch {
+            match cmd {
+                .Answer(id) => simulate(mut s, id, false, .Active)
+                .Hangup(id) => {
+                    simulate(mut s, id, id == s.back.id, .Idle)
+                    if s.front.phase == .Held { simulate(mut s, s.front.id, false, .Active) }
+                }
+                .Swap => simulate(mut s, s.back.id, false, .Active)
+                .Mute(value) => s.muted = value
+                .Hold { id, on } => simulate(mut s, id, false, if on { .Held } else { .Active })
+                _ => {}
+            }
+        }
+        if !batch.is_empty() || previous != phone.elapsed(s.front, s.now) { r.invalidate_all() }
+    }
+    0
+}

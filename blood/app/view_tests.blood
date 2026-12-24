@@ -1,0 +1,73 @@
+namespace jio
+
+fn apply_input(mut s: phone.State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut cmds)
+    move cmds
+}
+
+test "cached recent recall" {
+    let s = phone.State {}
+    phone.record(mut s, phone.Slot { phase: .Active, number: "fixture A" })
+    let old = s.recent_rev
+    let scene = ui.Scene.open<Msg>(256, 648.0, 530.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    phone.record(mut s, phone.Slot { phase: .Ringing, number: "fixture B" })
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    let first = ui.key("window").child("sidebar").child("calls").child("calls_list").child("recent1")
+    scene.input_with(mut s, .Activate { id: first }, draw_window, apply_input)
+    assert s.input == "fixture B" && s.queued.is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Recall { index: 0, revision: old }, mut cmds)
+    assert s.input == "fixture B" && s.queued.is_empty()
+}
+
+fn tap_at(mut scene: ui.Scene<Msg>, mut s: phone.State, x: f32, y: f32) {
+    scene.input_with(mut s, .Down { x, y }, draw_window, apply_input)
+    scene.input_with(mut s, .Up { x, y }, draw_window, apply_input)
+}
+
+test "dialpad and call respond across the key surface" {
+    let s = phone.State { line: phone.Line { status: .Online } }
+    let scene = ui.Scene.open<Msg>(512, 648.0, 530.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    tap_at(mut scene, mut s, 458.0, 296.0)
+    assert s.input == "8"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    tap_at(mut scene, mut s, 534.0, 160.0)
+    assert s.input == "83"
+    s.input = "2025550100"
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    tap_at(mut scene, mut s, 334.0, 439.0)
+    assert s.pending_dial && s.queued.len() == 1
+}
+
+test "typing a number before focusing the field" {
+    let s = phone.State {}
+    let scene = ui.Scene.open<Msg>(512, 648.0, 530.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    scene.input_with(mut s, .Key { key: .Char { ch: 56u32 } }, draw_window, apply_input)
+    assert s.input == "8"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    scene.input_with(mut s, .Key { key: .Backspace }, draw_window, apply_input)
+    assert s.input.is_empty()
+}
+
+test "the Mac requires a physical device as well as both bridge edges" {
+    let events = [
+        r#"{"id":1,"ok":true,"speaker":true,"microphone":true,"active":false}"#,
+        r#"{"id":1,"ok":true,"speaker":true,"microphone":false,"active":true}"#,
+        r#"{"id":1,"ok":true,"speaker":false,"microphone":true,"active":true}"#,
+        r#"{"id":1,"ok":true,"speaker":true,"microphone":true,"active":true}"#
+    ]
+    for i in 0..4u64 {
+        let .Reply { bridge, .. } = phone.decode(events[i])? else { assert false; return }
+        assert bridge_ready(bridge) == (i == 3)
+    }
+}

@@ -38,6 +38,8 @@ Follow [FIRST_RUN.md](FIRST_RUN.md) to set up the line and place a test call. Ca
 
 ### Native Mac clients
 
+The **[Blood beta](blood/README.md)** uses Metal on Apple silicon and requires macOS 15 or later. Install the matching Desktop DMG and Blood ZIP in Applications. In Desktop, choose **JioJoin → Copy sign-in to JioJoin Blood…**, then quit Desktop before launching Blood. Your existing router slot carries over. Blood requires a Desktop sign-in and keeps separate call history.
+
 The **SwiftUI beta** is the `JioJoin-Swift-macos-arm64.zip` download for Apple silicon running macOS 13 or later. Unzip it and move JioJoin to Applications. Quit Desktop before opening it. It has a separate Keychain identity, Contacts lookup, an incoming call panel and a menu bar item. Pairing uses one of the router’s slots. Check available slots before requesting a code. The native client recognizes the tested router public key. Other firmware may need a different key. Pairing and carrier calls on SwiftUI still need field testing.
 
 To build it locally, build the shared engine as below, run `swift test --package-path macos -j 1`, then `bash macos/scripts/bundle-app.sh`. The output is `macos/dist/JioJoin.app`.

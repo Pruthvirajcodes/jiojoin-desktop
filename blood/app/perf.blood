@@ -1,0 +1,26 @@
+namespace jio
+
+
+// Exercise the real view with a full sidebar. The fake backend excludes
+// GPU presentation and OS font latency from these measurements.
+fn scene_frames(mut b: std.perf.Bencher, active: bool) -> u64 {
+    let s = phone.State { line: phone.Line { status: .Online }, now: 1 }
+    for i in 0..100u64 {
+        phone.record(mut s, phone.Slot { phase: .Active, number: "Test line $i", incoming: i%2 == 0 })
+    }
+    if active { simulate(mut s, 0, false, .Active) }
+    let scene = ui.Scene.open<Msg>(1024, 648.0, 530.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    while b.step() {
+        s.now += 80000000
+        if active { s.level = (s.level + 17) % 255 }
+        else { s.input = if s.input.len() == 3 { "1000" } else { "100" } }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_window)
+    }
+    shell.presented
+}
+
+pub fn bench_active_frame(mut b: std.perf.Bencher) -> u64 { scene_frames(mut b, true) }
+pub fn bench_typing_frame(mut b: std.perf.Bencher) -> u64 { scene_frames(mut b, false) }

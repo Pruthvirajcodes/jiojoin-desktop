@@ -1,0 +1,175 @@
+namespace phone
+
+// Offline policy model for two independent devices sharing one carrier line.
+// Decisions refer to the current session on that device. The model neither
+// generates credentials nor implements a network listener.
+@derive(Copy, Eq, Hash, Show)
+enum Enrollment { Unknown, AwaitingApproval, Approved }
+@derive(Copy, Eq, Hash, Show)
+enum LocalRegistration { Idle, Challenged, WaitingForLine, Registered }
+
+@derive(Copy, Eq, Hash, Show)
+struct Handset {
+    enrollment: Enrollment = .Unknown
+    registration: LocalRegistration = .Idle
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct VoiceGateway {
+    first: Handset = Handset {}
+    second: Handset = Handset {}
+    upstream: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum DeviceEvent { Request, Approved, Declined, Register, Accepted, Rejected, Expire, Revoke }
+@derive(Copy, Eq, Hash, Show)
+enum GatewayEvent { LineUp, LineDown, First(DeviceEvent), Second(DeviceEvent) }
+
+fn device_step(before: Handset, event: DeviceEvent, upstream: bool) -> Handset {
+    let d = before
+    match event {
+        .Request if d.enrollment == .Unknown => d.enrollment = .AwaitingApproval
+        .Approved if d.enrollment == .AwaitingApproval => d.enrollment = .Approved
+        .Declined if d.enrollment == .AwaitingApproval => d.enrollment = .Unknown
+        .Register if d.enrollment == .Approved => d.registration = .Challenged
+        .Accepted if d.registration == .Challenged => {
+            d.registration = if upstream { .Registered } else { .WaitingForLine }
+        }
+        .Rejected if d.registration == .Challenged => d.registration = .Idle
+        .Expire => d.registration = .Idle
+        .Revoke => d = Handset {}
+        _ => {}
+    }
+    d
+}
+
+fn line_change(mut d: Handset, up: bool) {
+    if up && d.registration == .WaitingForLine { d.registration = .Registered }
+    if !up { d.registration = .Idle }
+}
+
+fn gateway_step(before: VoiceGateway, event: GatewayEvent) -> VoiceGateway {
+    let g = before
+    match event {
+        .LineUp | .LineDown => {
+            g.upstream = event == .LineUp
+            line_change(mut g.first, g.upstream)
+            line_change(mut g.second, g.upstream)
+        }
+        .First(e) => g.first = device_step(g.first, e, g.upstream)
+        .Second(e) => g.second = device_step(g.second, e, g.upstream)
+    }
+    g
+}
+
+@derive(Copy) struct GatewayModel {}
+
+impl verify.Named<GatewayEvent> for GatewayModel {
+    fn action_name(_m: Self, a: GatewayEvent) -> str { std.text.show(a) }
+}
+impl verify.Model<VoiceGateway, GatewayEvent> for GatewayModel {
+    fn init(_m: Self, mut out: Vec<VoiceGateway>) { out.push(VoiceGateway {}) }
+    fn actions(_m: Self, _s: VoiceGateway, mut out: Vec<GatewayEvent>) {
+        // Include rejected and out-of-order events as self-loops.
+        out.push(.LineUp)
+        out.push(.LineDown)
+        for e in [DeviceEvent.Request, DeviceEvent.Approved, DeviceEvent.Declined, DeviceEvent.Register,
+                  DeviceEvent.Accepted, DeviceEvent.Rejected, DeviceEvent.Expire, DeviceEvent.Revoke] {
+            out.push(.First(e))
+            out.push(.Second(e))
+        }
+    }
+    fn step(_m: Self, s: VoiceGateway, a: GatewayEvent) -> Option<VoiceGateway> {
+        .Some(gateway_step(s, a))
+    }
+    fn check(_m: Self, s: VoiceGateway, mut out: Vec<verify.FailureId>) {
+        for d in [s.first, s.second] {
+            if d.registration != .Idle && d.enrollment != .Approved { breach(mut out, "unapproved handset") }
+            if d.registration == .Registered && !s.upstream { breach(mut out, "no carrier") }
+            if d.registration == .WaitingForLine && s.upstream { breach(mut out, "stuck on reconnect") }
+            if d.enrollment != .AwaitingApproval && device_step(d, .Approved, s.upstream) != d {
+                breach(mut out, "unsolicited enrollment")
+            }
+            if d.registration != .Challenged && device_step(d, .Accepted, s.upstream) != d {
+                breach(mut out, "unsolicited registration")
+            }
+        }
+        let drop = gateway_step(s, .LineDown)
+        if drop.first.registration != .Idle || drop.second.registration != .Idle ||
+           drop.first.enrollment != s.first.enrollment || drop.second.enrollment != s.second.enrollment {
+            breach(mut out, "line loss changed trust or retained a session")
+        }
+        let a = gateway_step(s, .First(.Revoke))
+        let b = gateway_step(s, .Second(.Revoke))
+        if a.first != (Handset {}) || b.second != (Handset {}) || a.second != s.second || b.first != s.first ||
+           a.upstream != s.upstream || b.upstream != s.upstream { breach(mut out, "revocation isolation") }
+    }
+}
+
+test "JUICE two devices and one carrier registration" {
+    let result = verify.spec<GatewayModel, VoiceGateway, GatewayEvent>(GatewayModel {}).try_explore(.{ name: "Gateway", deadlock: true })
+    let verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } = result.verdict else { assert false; return }
+    dbg("$states states $edges edges depth $depth")
+    let simultaneous = false
+    let waiting = false
+    for i in 0..states {
+        if result.space.get_cloned(i) is .Some(g) {
+            if g.first.registration == .Registered && g.second.registration == .Registered { simultaneous = true }
+            if g.first.registration == .WaitingForLine && g.second.registration == .WaitingForLine {
+                let up = gateway_step(g, .LineUp)
+                waiting = up.first.registration == .Registered && up.second.registration == .Registered
+            }
+        }
+    }
+    assert simultaneous && waiting
+}
+
+test "JUICE rejection, renewal and revocation" {
+    let g = VoiceGateway { upstream: true }
+    for e in [DeviceEvent.Request, DeviceEvent.Declined, DeviceEvent.Approved, DeviceEvent.Register, DeviceEvent.Accepted] {
+        g = gateway_step(g, .First(e))
+    }
+    assert g.first == Handset {}
+    for e in [DeviceEvent.Request, DeviceEvent.Approved, DeviceEvent.Register, DeviceEvent.Rejected, DeviceEvent.Accepted] {
+        g = gateway_step(g, .First(e))
+    }
+    assert g.first.enrollment == .Approved && g.first.registration == .Idle
+    for _i in 0..2u64 {
+        g = gateway_step(g, .First(.Register))
+        assert g.first.registration == .Challenged
+        g = gateway_step(g, .First(.Accepted))
+        assert g.first.registration == .Registered
+    }
+    g = gateway_step(g, .First(.Register))
+    g = gateway_step(g, .First(.Revoke))
+    g = gateway_step(g, .First(.Accepted))
+    assert g.first == Handset {}
+}
+
+// Exercise the actual client codec with synthetic replies. An ONT status
+// response or a successful RPC alone cannot stand in for a SIP registration.
+test "JUICE distinguishes router health, account delivery and SIP registration" {
+    let g = Gateway { address: "192.168.1.1", local: "192.168.1.2" }
+    let status = r#"{"JFVRegStatus":true}"#
+    assert ont(status)?
+    let fixture = r#"<wap-provisioningdoc><characteristic type="application"><characteristic type="appauth"><parm name="realm" value="voice.invalid"/><parm name="username" value="fixture"/><parm name="userpwd" value="fake-only"/></characteristic><parm name="uuid_value" value="test-instance"/><parm name="public_user_identity" value="sip:unit@voice.invalid"/></characteristic></wap-provisioningdoc>"#
+    for refused in [status, "", "<wap-provisioningdoc/>", fixture.replace("fake-only", ""),
+                    fixture.replace("test-instance", ""), fixture.replace("sip:unit@voice.invalid", "")] {
+        assert account(refused, g).is_none()
+    }
+    let line = Line { status: .Credentials }
+    assert advance(line, .Registered).is_none()
+    let .Some(a) = account(fixture, g) else { assert false; return }
+    let packet = encode(1, .Register(a.fields.clone()), Saved {}, "")
+    let request = std.json.Cursor.new(packet)
+    assert request.field("cmd")?.as_str()? == "register"
+    assert request.field("instanceId")?.as_str()? == "test-instance"
+    assert request.field("authUser")?.as_str()? == "fixture"
+    let .Some(pending) = advance(line, .Loaded) else { assert false; return }
+    assert pending.status == .Registering
+    assert decode(r#"{"id":1,"ok":true}"#)? is .Reply { ok: true, .. }
+    assert decode(r#"{"event":"reg","state":"failed","code":403}"#)? is .Registration { state: "failed", code: 403 }
+    assert decode(r#"{"event":"reg","state":"registered","code":200}"#)? is .Registration { state: "registered", code: 200 }
+    assert advance(pending, .Registered) is .Some(ready) && ready.status == .Online
+}

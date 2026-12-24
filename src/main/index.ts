@@ -24,6 +24,7 @@ import {
 } from "@shared/types";
 import { setLaunchAtLogin } from "./autostart";
 import { type Backend, dewhitelistDevice } from "./backend";
+import { bloodPath, copySignIn } from "./blood-import";
 import { CallsController } from "./calls/controller";
 import { buildDiagnostics } from "./diagnostics";
 import { EngineProcess } from "./engine/process";
@@ -453,7 +454,33 @@ async function main(): Promise<void> {
     });
   }
 
-  Menu.setApplicationMenu(buildMenu(windows, quit));
+  let copying = false;
+  const transfer = async () => {
+    if (copying) return;
+    const account = vault.get();
+    if (!account?.onboarded || calls.active) {
+      dialog.showErrorBox("Cannot copy sign-in", "Sign in to Desktop and finish any calls first.");
+      return;
+    }
+    copying = true;
+    try {
+      const { response } = await dialog.showMessageBox({
+        message: "Copy your line to JioJoin Blood?",
+        detail: "This replaces the Blood sign-in in Keychain. Both apps will share one router slot. Quit Desktop before you open Blood. Call history stays separate.",
+        buttons: ["Cancel", "Copy sign-in"],
+        cancelId: 0, defaultId: 0,
+      });
+      if (response !== 1) return;
+      if (calls.active || vault.get()?.deviceId !== account.deviceId || !vault.get()?.onboarded) return;
+      await copySignIn(bloodPath, __BLOOD_SHA256__, account.deviceId);
+      await dialog.showMessageBox({ message: "Sign-in copied", detail: "Quit Desktop before starting JioJoin Blood." });
+    } catch {
+      dialog.showErrorBox("Could not copy sign-in", "Install JioJoin Blood from the same release in Applications and allow Keychain access.");
+    } finally {
+      copying = false;
+    }
+  };
+  Menu.setApplicationMenu(buildMenu(windows, quit, !demo && __BLOOD_SHA256__ ? transfer : undefined));
 
   app.on("second-instance", () => windows.showMain());
   app.on("activate", () => windows.showMain());
@@ -545,7 +572,9 @@ function watchNetwork(onChange: () => void): void {
   });
 }
 
-function buildMenu(windows: Windows, quit: () => void): Menu {
+declare const __BLOOD_SHA256__: string;
+
+function buildMenu(windows: Windows, quit: () => void, transfer?: () => void): Menu {
   const mac = process.platform === "darwin";
   const go = (view: MainView) => () => windows.showMain(view);
   const template: MenuItemConstructorOptions[] = [
@@ -555,6 +584,7 @@ function buildMenu(windows: Windows, quit: () => void): Menu {
             label: "JioJoin",
             submenu: [
               { role: "about" as const, label: "About JioJoin" },
+              ...(transfer ? [{ label: "Copy sign-in to JioJoin Blood…", click: transfer }] : []),
               { type: "separator" as const },
               { label: "Settings…", accelerator: "Cmd+,", click: go("settings") },
               { type: "separator" as const },

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIconFile</key><string>JioJoin</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>CFBundleExecutable</key><string>JioJoin</string>
+<key>CFBundleIdentifier</key><string>dev.codetorso.jiojoin.blood</string>
+<key>CFBundleName</key><string>JioJoin Blood</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Use the microphone for JioJoin calls.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Connect to the local Jio router for your phone line.</string>
+</dict></plist>

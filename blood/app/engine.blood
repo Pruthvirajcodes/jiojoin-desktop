@@ -1,0 +1,169 @@
+namespace jio
+
+const SERVICE: str = "dev.codetorso.jiojoin.blood"
+
+@derive(Copy)
+enum Pending { Hello, Register, Devices, Bridge, Dial, Mute(bool), Action }
+@derive(Copy) struct Request { kind: Pending, deadline: u64 }
+
+struct Session {
+    revision: u64 = 0
+    next: u64 = 1
+    pending: Map<u64, Request> = Map.new<u64, Request>()
+    events: Vec<phone.Event> = Vec.with_capacity(16)
+    frames: phone.Frames = phone.Frames {}
+    bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    tx_queue: Vec<phone.Command> = Vec.with_capacity(8)
+    deadline: u64 = 0
+}
+
+fn start(mut children: Vec<std.sys.IoChild>) -> bool needs { std.sys.Process, std.os.Libc } {
+    let own = std.os.self_path() ?? ""
+    let parent = std.path.parent(own) ?? return false
+    let program = std.path.join(parent, "jiojoin-engine")
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = try { std.sys.spawn_io(std.sys.command(program), opts)? } catch { std.sys.IoError { .. } => return false }
+    children.push_linear(move child)
+    true
+}
+
+fn stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    if (child.wait_within(2500000000) ?? .None).is_some() {
+        let _ = child.close_exit() ?? .Unknown
+    } else { child.abort() }
+}
+
+fn send(mut session: Session, mut child: std.sys.IoChild, s: phone.State, cmd: phone.Command) -> bool {
+    let kind: Pending = match cmd {
+        .Hello => .Hello
+        .Register(_) => .Register
+        .Devices => .Devices
+        .AudioStatus => .Bridge
+        .Dial(_) => .Dial
+        .Mute(on) => .Mute(on)
+        _ => .Action
+    }
+    let id = session.next
+    if session.pending.len() >= 64 || !phone.encode_into(id, cmd, s.prefs, s.domain, mut session.tx_buf) { return false }
+    // Keep registration credentials out of the reusable buffer after sending.
+    defer {
+        if kind is .Register { session.tx_buf = std.bytes.Bytes.new() }
+    }
+    let raw = session.tx_buf.view_of()
+    if raw.len == 0 || raw.len >= 16384 { return false }
+    // Never block the UI if a stalled engine stops reading its command pipe.
+    // A partial frame retires this session rather than replaying a dial.
+    if (child.write_some(raw) ?? 0) != raw.len { return false }
+    session.pending.insert(id, Request { kind, deadline: s.now + 10000000000 })
+    session.next = if id >= 16000000 { 1 } else { id+1 }
+    true
+}
+
+fn reply(mut s: phone.State, mut session: Session, move e: phone.Event) -> bool needs { std.sys.Stdio } {
+    match move e {
+        .Ready => s.queued.push(.Hello)
+        .Fatal | .Invalid => { s.notice = "Engine protocol error"; return false }
+        .Changed => { phone.check_route(mut s); s.queued.push(.Devices) }
+        .AudioError => {
+            s.notice = "Check your audio devices"
+            if s.front.phase == .Active && s.check_audio_at == 0 && s.route.step != .Failed { s.check_audio_at = s.now + 500000000 }
+        }
+        .Busy(number) => {
+            phone.record(mut s, phone.Slot { phase: .Ringing, number: move number, incoming: true })
+        }
+        .Level(level) => s.level = std.num.min(level, 255)
+        .Call(d) => {
+            phone.route_event(mut s, move d)
+            if s.deferred && !phone.has_dialog(s) { return false }
+        }
+        .Transport(state) => {
+            if state == "disconnected" || state == "rejected" {
+                s.notice = "Line disconnected"
+                return phone.disconnected(mut s)
+            }
+        }
+        .Registration { state, code } => {
+            if state == "registered" && code == 200 {
+                s.deferred = false
+                s.line = phone.advance(s.line, .Registered) ?? s.line
+                session.deadline = 0
+                s.notice = ""
+                std.sys.Stdio.eprintln("SIP registration 200 OK")
+            } else if state == "failed" || state == "unregistered" {
+                s.notice = "Registration failed ($code)"
+                return phone.disconnected(mut s)
+            }
+        }
+        .Reply { id, ok, devices, protocol, bridge } => {
+            let .Some(req) = session.pending.remove(id) else { s.notice = "Unexpected engine reply"; return false }
+            if !ok {
+                s.notice = "Engine rejected the request"
+                if req.kind is .Dial { s.pending_dial = false }
+                if req.kind is .Register || req.kind is .Hello { return false }
+            } else {
+                match req.kind {
+                    .Hello => {
+                        if protocol != 1 { return false }
+                        s.ready = true
+                        session.deadline = 0
+                        s.queued.push(.Select)
+                        s.queued.push(.Devices)
+                    }
+                    .Devices => {
+                        std.sys.Stdio.eprintln("Audio devices ${devices.len()}")
+                        s.devices = move devices
+                    }
+                    .Bridge => phone.bridge_result(mut s, bridge_ready(bridge))
+                    .Mute(value) => s.muted = value
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+fn pump(mut s: phone.State, mut session: Session, mut child: std.sys.IoChild) -> bool needs { std.sys.Stdio } {
+    if session.deadline != 0 && s.now > session.deadline { s.notice = "Engine timed out"; return false }
+    if !session.pending.is_empty() {
+        let expired = false
+        session.pending.for_each(|_k, req| { if s.now > req.deadline { expired = true } })
+        if expired { s.notice = "No engine reply"; return false }
+    }
+    for _i in 0..8u64 {
+        session.bytes.clear()
+        let count = try { child.read_stdout_within(mut session.bytes, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break
+            std.sys.IoError { .. } => return false
+        }
+        if count == 0 || !session.frames.feed(session.bytes.view_of(), mut session.events) { return false }
+    }
+    // Keep the vector capacity across reads. Pop in wire order without
+    // shifting the remaining events or cloning dialog strings.
+    session.events.reverse()
+    while session.events.try_pop() is .Some(e) {
+        if e is .Level(level) {
+            let clamped = std.num.min(level, 255)
+            if !s.metering || clamped == s.level { continue }
+        }
+        session.revision += 1
+        if !reply(mut s, mut session, move e) { return false }
+    }
+    if s.check_audio_at != 0 && s.now >= s.check_audio_at {
+        s.queued.push(.AudioStatus)
+        s.check_audio_at = 0
+    }
+    if !s.queued.is_empty() {
+        let cmds = std.mem.replace(mut s.queued, std.mem.take(mut session.tx_queue))
+        let ok = for cmd in cmds {
+            if !send(mut session, mut child, s, cmd) { s.notice = "Engine write failed"; break false }
+        } else { true }
+        cmds.clear()
+        session.tx_queue = move cmds
+        if !ok { return false }
+    }
+    true
+}

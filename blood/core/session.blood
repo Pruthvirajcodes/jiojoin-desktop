@@ -1,0 +1,157 @@
+namespace phone
+
+pub struct Slot {
+    id: u64 = 99
+    phase: Phase = .Idle
+    number: str = ""
+    incoming: bool = false
+    remote_held: bool = false
+    started: u64 = 0
+}
+
+pub struct State {
+    line: Line = Line {}
+    front: Slot = Slot {}
+    back: Slot = Slot {}
+    muted: bool = false
+    input: str = ""
+    pending_dial: bool = false
+    picker: u8 = 0
+    devices: Vec<Device> = []
+    prefs: Saved = Saved {}
+    recent_rev: u64 = 1
+    queued: Vec<Command> = []
+    now: u64 = 0
+    level: u64 = 0
+    metering: bool = false
+    notice: str = ""
+    dirty: bool = false
+    notify: bool = false
+    retry_at: u64 = 0
+    domain: str = ""
+    endpoint: str = ""
+    local: str = ""
+    deferred: bool = false
+    ready: bool = false
+    route: Route = Route {}
+    check_audio_at: u64 = 0
+}
+
+pub fn elapsed(slot: Slot, now: u64) -> u64 {
+    if slot.started == 0 || slot.started > now { 0 } else { (now - slot.started) / 1000000000 }
+}
+
+pub fn record(mut s: State, move call: Slot) {
+    if call.phase == .Idle { return }
+    let seconds = elapsed(call, s.now)
+    let incoming = call.incoming
+    if s.prefs.recent.len() >= 100 { let _ = s.prefs.recent.remove(0) ?? Recent { number: "", incoming: false, seconds: 0 } }
+    s.prefs.recent.push(Recent { number: move call.number, incoming, seconds })
+    s.recent_rev += 1
+    s.dirty = true
+}
+
+pub fn route_event(mut s: State, move d: Dialog) {
+    let primary = d.id == s.front.id
+    let secondary = d.id == s.back.id
+    let was_active = s.front.id
+    if !primary && !secondary && ((d.secondary && s.back.phase != .Idle) || (!d.secondary && s.front.phase != .Idle)) {
+        s.notice = "Unexpected call identity"
+        return
+    }
+    if !d.secondary { s.pending_dial = false }
+    if d.phase == .Idle {
+        if primary {
+            let ended = std.mem.replace(mut s.front, std.mem.replace(mut s.back, Slot {}))
+            record(mut s, move ended)
+            if s.front.phase == .Ringing { s.notify = true }
+        } else if secondary {
+            let ended = std.mem.replace(mut s.back, Slot {})
+            record(mut s, move ended)
+        }
+    } else {
+        if (primary && d.secondary) || (secondary && !d.secondary) {
+            let next = std.mem.replace(mut s.back, move s.front)
+            s.front = move next
+            if s.back.phase != .Ringing { s.back.phase = .Held }
+            if s.front.phase == .Ringing { s.front.phase = .Connecting }
+        }
+        let fresh = !primary && !secondary
+        if d.incoming && d.phase == .Ringing && fresh { s.notify = true }
+        let old = if d.secondary { s.back.started } else { s.front.started }
+        let start = if d.phase == .Active && old == 0 { s.now } else { old }
+        // The engine detaches the old bridge before the hold response arrives.
+        let phase = if d.secondary && d.phase == .Active { Phase.Held } else { d.phase }
+        let slot = Slot { id: d.id, number: move d.number, incoming: d.incoming, phase, remote_held: d.remote_held, started: start }
+        if d.secondary { s.back = move slot }
+        else { s.front = move slot }
+    }
+    s.muted = d.muted && s.front.phase != .Idle
+    let live = s.front.phase == .Active && !s.front.remote_held
+    if live && s.metering && s.front.id != was_active { check_route(mut s) }
+    if live != s.metering {
+        s.metering = live
+        s.level = 0
+        s.queued.push(.Meter(live))
+        if live { check_route(mut s) }
+        else { s.route = reroute(s.route, .Stop) ?? Route {}; s.check_audio_at = 0 }
+    }
+}
+
+
+pub fn controls(s: State, a: Action) -> bool {
+    let calls = Calls { front: s.front.phase, back: s.back.phase, bridge: if s.front.phase == .Active { 1 } else { 0 } }
+    transition(calls, a).is_some()
+}
+
+pub fn check_route(mut s: State) {
+    s.route = Route { input_pin: !s.prefs.input.is_empty(), output_pin: !s.prefs.output.is_empty() }
+    if s.front.phase == .Active && !s.front.remote_held {
+        s.route = reroute(s.route, .Start) ?? s.route
+        s.check_audio_at = s.now + 500000000
+    }
+}
+
+// PJMEDIA owns HAL. Check the bridge after it has processed its asynchronous
+// connections. Retry at most twice and never overwrite a stored preference.
+pub fn bridge_result(mut s: State, healthy: bool) {
+    if s.front.phase != .Active || s.front.remote_held { return }
+    if s.route.step == .Refresh { s.route = reroute(s.route, .Refreshed) ?? s.route }
+    if healthy {
+        s.route = reroute(s.route, .Opened) ?? s.route
+        s.check_audio_at = 0
+        if s.notice == "Check your audio devices" { s.notice = "" }
+    } else {
+        s.route = reroute(s.route, .InvalidDevice) ?? s.route
+        if s.route.step == .Refresh {
+            s.queued.push(.Select)
+            s.check_audio_at = s.now + 1000000000
+        } else { s.notice = "Check your audio devices" }
+    }
+}
+
+pub fn has_dialog(s: State) -> bool { s.front.phase != .Idle || s.back.phase != .Idle }
+
+pub fn disconnected(mut s: State) -> bool {
+    s.deferred = has_dialog(s)
+    s.deferred
+}
+
+pub fn restart(mut s: State) {
+    let a = std.mem.replace(mut s.front, Slot {})
+    let b = std.mem.replace(mut s.back, Slot {})
+    record(mut s, move a)
+    record(mut s, move b)
+    s.ready = false
+    s.devices.clear()
+    s.domain = ""
+    s.deferred = false
+    s.pending_dial = false
+    s.metering = false
+    s.muted = false
+    s.level = 0
+    s.notify = false
+    s.check_audio_at = 0
+    s.route = Route {}
+    s.queued.clear()
+}

@@ -1,0 +1,134 @@
+namespace phone
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Phase { Idle, Dialing, Ringing, Connecting, Active, Held }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Calls {
+    front: Phase = .Idle
+    back: Phase = .Idle
+    // Physical dialog indices survive changes in presentation order.
+    reversed: bool = false
+    bridge: u8 = 0
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Action { Dial, Incoming, Accept, Connected, Hold, Resume, Swap, End, EndOther, Crash }
+
+pub fn transition(before: Calls, action: Action) -> Option<Calls> {
+    let c = before
+    match action {
+        .Dial if c.front == .Idle => c.front = .Dialing
+        .Incoming if c.front == .Idle => c.front = .Ringing
+        // A competing INVITE cannot take the slot reserved by dial.
+        .Incoming if c.front == .Dialing || c.front == .Connecting || c.front == .Ringing => return .Some(c)
+        .Incoming if (c.front == .Active || c.front == .Held) && c.back == .Idle => c.back = .Ringing
+        .Accept if c.back == .Ringing => {
+            c.front = .Connecting
+            c.back = .Held
+            c.reversed = !c.reversed
+            c.bridge = 0
+        }
+        .Accept if c.front == .Ringing || c.front == .Dialing => c.front = .Connecting
+        .Connected if c.front == .Connecting || c.front == .Dialing => {
+            c.front = .Active
+            c.bridge = if c.reversed { 2 } else { 1 }
+        }
+        .Hold if c.front == .Active => {
+            c.front = .Held
+            c.bridge = 0
+        }
+        .Resume if c.front == .Held => {
+            c.front = .Active
+            c.bridge = if c.reversed { 2 } else { 1 }
+        }
+        .Swap if c.front == .Active && c.back == .Held => {
+            c.reversed = !c.reversed
+            c.bridge = 3 - c.bridge
+        }
+        .End if c.front != .Idle => {
+            if c.back == .Idle { return .Some(Calls {}) }
+            c.front = c.back
+            c.back = .Idle
+            c.reversed = !c.reversed
+            c.bridge = 0
+        }
+        .EndOther if c.back != .Idle => c.back = .Idle
+        .Crash => c = Calls {}
+        _ => return .None
+    }
+    .Some(c)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AudioStep { Idle, Refresh, Opening, Playing, Failed }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Route {
+    input_pin: bool = false
+    output_pin: bool = false
+    step: AudioStep = .Idle
+    retry: u8 = 0
+    stale: bool = true
+    software: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Change { Start, Stop, Input, Output, Inventory, Refreshed, Opened, InvalidDevice }
+
+pub fn reroute(before: Route, a: Change) -> Option<Route> {
+    let r = before
+    match a {
+        .Stop => return .Some(Route { input_pin: r.input_pin, output_pin: r.output_pin })
+        .Start if r.step == .Idle || r.step == .Failed => { r.step = .Refresh; r.retry = 0 }
+        .Input | .Output | .Inventory => {
+            if a == .Input && r.input_pin && r.retry != 2 { return .None }
+            if a == .Output && r.output_pin && r.retry != 2 { return .None }
+            r.stale = true
+            r.retry = 0
+            if r.step != .Idle { r.step = .Refresh }
+        }
+        .Refreshed if r.step == .Refresh => {
+            r.step = .Opening
+            r.stale = false
+            r.software = r.retry != 2 && (r.input_pin || r.output_pin)
+        }
+        .Opened if r.step == .Opening => r.step = .Playing
+        .InvalidDevice if r.step == .Playing || r.step == .Opening => {
+            r.stale = true
+            if r.retry == 2 { r.step = .Failed }
+            else {
+                r.retry += 1
+                r.step = .Refresh
+            }
+        }
+        _ => return .None
+    }
+    .Some(r)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Status { Discover, Probe, Credentials, Registering, Online, Offline, Backoff }
+@derive(Copy, Eq, Hash, Show)
+pub struct Line { status: Status = .Discover, attempts: u8 = 0 }
+@derive(Copy, Eq, Hash, Show)
+pub enum Signal { Gateway, Router, Loaded, Registered, Drop, Up, Failure, Retry }
+
+pub fn advance(before: Line, a: Signal) -> Option<Line> {
+    let l = before
+    match a {
+        .Gateway if l.status == .Discover => l.status = .Probe
+        .Router if l.status == .Probe => l.status = .Credentials
+        .Loaded if l.status == .Credentials => l.status = .Registering
+        .Registered if l.status == .Registering => l = Line { status: .Online }
+        .Drop => l.status = .Offline
+        .Up if l.status == .Offline => l.status = .Discover
+        .Failure if l.status != .Offline && l.status != .Backoff => {
+            l.status = .Backoff
+            if l.attempts < 5 { l.attempts += 1 }
+        }
+        .Retry if l.status == .Backoff => l.status = .Discover
+        _ => return .None
+    }
+    .Some(l)
+}

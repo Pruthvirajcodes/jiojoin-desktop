@@ -1,0 +1,253 @@
+namespace phone
+
+pub struct Gateway { address: str, local: str }
+pub struct Account { domain: str, fields: str }
+
+pub struct LocalRoute { address: str, iface: str }
+
+pub fn local_route(output: str) -> Option<LocalRoute> {
+    let address = ""
+    let iface = ""
+    for line in output.lines() {
+        let parts = line.trim().split(": ")
+        if parts.len() != 2 { continue }
+        if parts[0] == "gateway" { address = parts[1].trim() }
+        if parts[0] == "interface" { iface = parts[1].trim() }
+    }
+    if !private_ip(address) || !iface.starts_with("en") || iface.len() == 2 { return .None }
+    for i in 2..iface.len() {
+        if iface.byte(i) < 48 || iface.byte(i) > 57 { return .None }
+    }
+    .Some(LocalRoute { address: move address, iface: move iface })
+}
+
+pub fn private_ip(ip: str) -> bool {
+    let b: [u8] = ip
+    let n = b.len
+    if n < 7u64 || n > 15u64 { return false }
+    let octets: [u64; 4] = [0u64; 4]
+    let part: u64 = 0u64
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0..n {
+        let c = b[i]
+        if c == 46 {
+            if digits == 0u64 || part >= 3u64 { return false }
+            octets[part] = val
+            part += 1u64
+            val = 0u64
+            digits = 0u64
+        } else if c >= 48 && c <= 57 {
+            if digits == 1u64 && val == 0u64 { return false }
+            val = val * 10u64 + (c - 48).to_u64()
+            if val > 255u64 { return false }
+            digits += 1u64
+        } else {
+            return false
+        }
+    }
+    if part != 3u64 || digits == 0u64 { return false }
+    octets[3] = val
+    octets[0] == 10u64 || (octets[0] == 192u64 && octets[1] == 168u64) || (octets[0] == 172u64 && octets[1] >= 16u64 && octets[1] <= 31u64)
+}
+
+pub fn valid_id(id: str) -> bool {
+    let b: [u8] = id
+    if b.len != 17u64 { return false }
+    for i in 0..17u64 {
+        let c = b[i]
+        if i % 3u64 == 2u64 {
+            if c != 58 { return false }
+        } else if !(c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+pub fn provisioning_path(id: str) -> str {
+    if !valid_id(id) { return "" }
+    let escaped = id.replace(":", "%3A")
+    "/?terminal_sw_version=RCSAndrd&terminal_vendor=Desktop&terminal_model=Desktop&SMS_port=0&act_type=volatile&IMSI=&msisdn=&IMEI=&vers=0&token=&rcs_state=0&rcs_version=5.1B&rcs_profile=joyn_blackbird&client_vendor=JUIC&default_sms_app=2&default_vvm_app=0&device_type=vvm&client_version=JSEAndrd-1.0&mac_address=$escaped&alias=Desktop&nwk_intf=wifi"
+}
+
+fn parse_xml(body: str) -> Map<str, str> fails { xml.Error } {
+    let scan = xml.Scanner.new()
+    scan.push(body)
+    scan.finish()
+    let values = Map.new<str, str>()
+    let path: Vec<str> = []
+    loop {
+        match scan.next()? {
+            .Token { token: t } => {
+                let buf = scan.buffer()
+                if t.named(buf, "characteristic") {
+                    if t.kind == .StartTag {
+                        let group = if t.attr(buf, "type") is .Some(a) { std.text.ascii_lower_str(a.value(buf)) } else { "" }
+                        path.push(move group)
+                    } else if t.kind == .EndTag { let _ = path.pop() ?? "" }
+                } else if t.named(buf, "parm") && (t.kind == .EmptyTag || t.kind == .StartTag) {
+                    let .Some(k) = t.attr(buf, "name") else { continue }
+                    let .Some(v) = t.attr(buf, "value") else { continue }
+                    let key = std.text.ascii_lower_str(k.value(buf))
+                    if !values.contains(key) || path.contains("appauth") || path.contains("lbo_p-cscf_address") {
+                        values.insert(move key, v.value(buf).trim())
+                    }
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    move values
+}
+
+fn valid_domain(domain: str) -> bool {
+    if domain.is_empty() { return false }
+    for b in domain.chars() {
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+pub fn account(body: str, g: Gateway) -> Option<Account> {
+    if !private_ip(g.address) || !private_ip(g.local) || body.len() > 524288 { return .None }
+    let m = parse_xml(body) ?? Map.new<str, str>()
+    let realm = m.lookup("realm")?
+    let domain = m.get("home_network_domain_name") ?? realm.clone()
+    let secret = m.lookup("userpwd")?
+    let user = m.get("username") ?? (m.get("private_user_identity") ?? "").replace("sip:", "")
+    let identity = m.lookup("public_user_identity")?
+    let instance = m.lookup("uuid_value")?
+    let psap = (m.get("psoltid") ?? "").replace("+", "")
+    let pani = if psap.is_empty() { "GPON" } else { "GPON;PSAPId=+$psap" }
+    let parts = (m.get("address") ?? "").split(":")
+    let port = if parts.len() > 1 { std.num.parse_u64(parts[parts.len()-1]) ?? 5068 } else { 5068u64 }
+    if domain.is_empty() || realm.is_empty() || user.is_empty() || secret.is_empty() || !identity.starts_with("sip:") || !identity.contains("@") || instance.len() < 8 || port == 0 || port > 65535 { return .None }
+    if !valid_domain(domain) { return .None }
+    let fields = "\"proxy\":\"sip:${g.address}:$port;transport=tls;lr\",\"registrar\":\"sip:$domain\",\"identity\":${std.json.encode(identity)},\"authUser\":${std.json.encode(user)},\"authRealm\":${std.json.encode(realm)},\"password\":${std.json.encode(secret)},\"instanceId\":${std.json.encode(instance)},\"pani\":${std.json.encode(pani)},\"localAddress\":\"${g.local}\",\"tlsName\":\"jiofiber.local.html\",\"rtpPort\":52000,\"expires\":3600"
+    .Some(Account { domain: move domain, fields: move fields })
+}
+
+pub enum Operation { Probe, Provision, Waiting, SetWaiting(bool), Blocked, Block(str), Unblock(str) }
+
+pub fn request_config(ip: str, id: str, operation: Operation) -> str {
+    if !private_ip(ip) || (!(operation is .Probe) && !valid_id(id)) { return "" }
+    let port = if operation is .Provision { 8443u64 } else { 7443u64 }
+    let path = match operation {
+        .Probe => "/getONTDetails"
+        .Provision => provisioning_path(id)
+        .Waiting => "/callWaiting/?get"
+        .SetWaiting(on) => "/callWaiting/?set=$on"
+        .Blocked => "/blockContact?operation=get"
+        .Block(n) | .Unblock(n) => {
+            if !valid_contact(n) { return "" }
+            let escaped = n.replace("+", "%2B")
+            let op = if operation is .Block(_) { "add" } else { "del" }
+            "/blockContact?operation=$op&contact=$escaped"
+        }
+    }
+    let header = if operation is .Probe || operation is .Provision { "" } else { "header = \"X-MacAddress: $id\"\n" }
+    "resolve = \"jiofiber.local.html:$port:$ip\"\nurl = \"https://jiofiber.local.html:$port$path\"\n$header"
+}
+
+// ONT firmware offers TLS 1.2 with a self-signed leaf. Use the OS TLS
+// client with an explicit SPKI pin. No proxy, redirects, curlrc or argv secrets.
+pub service Router {
+    fn get(ip: str, id: str, op: Operation) -> str fails { std.sys.IoError }
+}
+
+pub fn begin_request(ip: str, id: str, op: Operation) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let config = request_config(ip, id, op)
+    if config.is_empty() { fail std.sys.io(.Invalid, "router") }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "--noproxy", "*", "--insecure", "--pinnedpubkey", "sha256//RWFupU1M6TaQmkWiapcxVRGqjL7rZQQ9Aejy0o+HFBQ=", "--silent", "--fail", "--max-time", "6", "--max-filesize", "524288", "--config", "-"]
+    cmd.timeout_ns = 8000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    try { child.write_all(config)? } catch {
+        std.sys.IoError { kind, .. } => { child.abort(); fail std.sys.io(kind, "router") }
+    }
+    child.close_stdin()
+    move child
+}
+
+pub layer Router.Live: Router needs { std.sys.Process } {
+    fn get(ip: str, id: str, op: Operation) -> str fails { std.sys.IoError } {
+        let child = begin_request(ip, id, op)?
+        let reply = child.close()?
+        if reply.status != .Code(0) { fail std.sys.io(.Invalid, "router") }
+        move reply.stdout
+    }
+}
+
+pub fn provision(g: Gateway, id: str) -> Option<Account> needs { Router } {
+    if !valid_id(id) || !private_ip(g.address) { return .None }
+    let body = Router.get(g.address, id, .Provision) ?? ""
+    account(body, g)
+}
+
+pub fn ont(body: str) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    for k in ["ModelNum", "SwVersion", "JFVVer", "JFVRegStatus", "IPv6Available"] {
+        if c.opt_field(k)?.is_some() { return true }
+    }
+    false
+}
+
+pub fn waiting_reply(body: str) -> Option<bool> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    while c.next_field()? is .Some(field) {
+        if std.text.ascii_lower_str(field.key_str()?) == "callwaitingstatus" {
+            if field.value.kind()? == .Bool { return .Some(field.value.as_bool()?) }
+            return match std.text.ascii_lower_str(field.value.as_str()?.trim()) {
+                "true" | "1" | "yes" => .Some(true)
+                "false" | "0" | "no" => .Some(false)
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+fn valid_contact(n: str) -> bool {
+    let digits = if n.starts_with("+") { n[1..] } else { n }
+    if digits.len() < 3 || digits.len() > 16 { return false }
+    for b in digits.chars() { if b < 48 || b > 57 { return false } }
+    true
+}
+
+fn collect(c: std.json.Cursor, mut numbers: Vec<str>, depth: u8) fails { std.json.Bad } {
+    if depth > 12 { return }
+    let scan = c
+    match c.kind()? {
+        .Object => while scan.next_field()? is .Some(f) { collect(f.value, mut numbers, depth+1)? }
+        .Array => while scan.next_elem()? is .Some(v) { collect(v, mut numbers, depth+1)? }
+        .Str => {
+            let n = c.as_str()?.trim().replace(" ", "").replace("-", "")
+            if valid_contact(n) && !numbers.contains(n) { numbers.push(move n) }
+        }
+        _ => {}
+    }
+}
+
+pub fn blocked_reply(body: str) -> Vec<str> fails { std.json.Bad } {
+    let numbers: Vec<str> = []
+    collect(std.json.Cursor.new(body), mut numbers, 0)?
+    move numbers
+}
+
+pub fn call_waiting(ip: str, id: str, value: Option<bool>) -> Option<bool> needs { Router } {
+    let op: Operation = match value { .Some(on) => .SetWaiting(on), .None => .Waiting }
+    let body = Router.get(ip, id, op) ?? return .None
+    waiting_reply(body) ?? .None
+}
+
+pub fn blocked(ip: str, id: str) -> Option<Vec<str>> needs { Router } {
+    let body = Router.get(ip, id, .Blocked) ?? return .None
+    .Some(blocked_reply(body) ?? return .None)
+}
+
+pub fn set_blocked(ip: str, id: str, n: str, on: bool) -> bool needs { Router } {
+    if !valid_contact(n) { return false }
+    let op: Operation = if on { .Block(n.clone()) } else { .Unblock(n.clone()) }
+    let _ = Router.get(ip, id, op) ?? return false
+    true
+}

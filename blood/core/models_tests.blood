@@ -1,0 +1,131 @@
+namespace phone
+
+@derive(Copy) struct CallsModel {}
+@derive(Copy) struct RouteModel {}
+@derive(Copy) struct LineModel {}
+
+pub fn breach(mut out: Vec<verify.FailureId>, rule: str) {
+    out.push(verify.FailureId.invariant("JioJoin", .Custom(rule.clone())))
+}
+
+pub fn calls_check(c: Calls, mut out: Vec<verify.FailureId>) {
+    if c.back == .Active || (c.front == .Idle && c.back != .Idle) { breach(mut out, "unowned dialog") }
+    if c.front == .Active {
+        if c.bridge != (if c.reversed { 2 } else { 1 }) { breach(mut out, "wrong dialog audible") }
+    } else if c.bridge != 0 { breach(mut out, "leaked audio") }
+    if transition(c, .Crash) != .Some(Calls {}) { breach(mut out, "restart") }
+    let next = transition(c, .End) ?? c
+    if (transition(next, .End) ?? next) != (Calls {}) { breach(mut out, "cannot terminate") }
+}
+
+pub fn route_check(r: Route, mut out: Vec<verify.FailureId>) {
+    if r.step == .Opening || r.step == .Playing {
+        if r.stale { breach(mut out, "stale id") }
+        if r.software != (r.retry < 2 && (r.input_pin || r.output_pin)) { breach(mut out, "echo mode") }
+        for change in [Change.Input, Change.Output, Change.Inventory] {
+            let must = change == .Inventory || r.retry == 2 || (change == .Input && !r.input_pin) || (change == .Output && !r.output_pin)
+            let next = reroute(r, change) ?? r
+            if (next.step == .Refresh) != must { breach(mut out, "independent defaults") }
+        }
+        let failed = reroute(r, .InvalidDevice) ?? r
+        if r.retry == 2 {
+            if failed.step != .Failed { breach(mut out, "unbounded retry") }
+        } else if failed.step != .Refresh || failed.retry != r.retry + 1 { breach(mut out, "missed retry") }
+    }
+}
+
+pub fn line_check(l: Line, mut out: Vec<verify.FailureId>) {
+    if l.attempts > 5 || (l.status == .Online && l.attempts != 0) { breach(mut out, "backoff") }
+    if l.status != .Registering && advance(l, .Registered).is_some() { breach(mut out, "late registration") }
+    let next = advance(l, .Drop) ?? l
+    let up = advance(next, .Up) ?? next
+    if next.status != .Offline || up.status != .Discover { breach(mut out, "network recovery") }
+}
+
+impl verify.Named<Action> for CallsModel {
+    fn action_name(_m: Self, a: Action) -> str { std.text.show(a) }
+}
+impl verify.Model<Calls, Action> for CallsModel {
+    fn init(_m: Self, mut out: Vec<Calls>) { out.push(Calls {}) }
+    fn actions(_m: Self, s: Calls, mut out: Vec<Action>) {
+        for a in [Action.Dial, Action.Incoming, Action.Accept, Action.Connected, Action.Hold, Action.Resume, Action.Swap, Action.End, Action.EndOther, Action.Crash] {
+            if transition(s, a).is_some() { out.push(a) }
+        }
+    }
+    fn step(_m: Self, s: Calls, a: Action) -> Option<Calls> { transition(s, a) }
+    fn check(_m: Self, s: Calls, mut out: Vec<verify.FailureId>) { calls_check(s, mut out) }
+}
+
+test "exhaust Calls" {
+    let found = verify.spec<CallsModel, Calls, Action>(CallsModel {}).try_explore(.{ name: "Calls", deadlock: true })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        dbg("$states states $edges edges depth $depth")
+        let waiting = false
+        let swapped = false
+        for i in 0..states {
+            if found.space.get_cloned(i) is .Some(c) {
+                if c.front == .Active && c.back == .Ringing { waiting = true }
+                if c.reversed && c.bridge == 2 && c.back == .Held {
+                    swapped = transition(c, .Swap) is .Some(next) && next.bridge == 1
+                }
+            }
+        }
+        assert waiting && swapped
+    } else { assert false }
+}
+
+impl verify.Named<Change> for RouteModel {
+    fn action_name(_m: Self, a: Change) -> str { std.text.show(a) }
+}
+impl verify.Model<Route, Change> for RouteModel {
+    fn init(_m: Self, mut out: Vec<Route>) { for input in [true, false] { for output in [true, false] { out.push(Route { input_pin: input, output_pin: output }) } } }
+    fn actions(_m: Self, s: Route, mut out: Vec<Change>) {
+        for a in [Change.Start, Change.Stop, Change.Input, Change.Output, Change.Inventory, Change.Refreshed, Change.Opened, Change.InvalidDevice] {
+            if reroute(s, a).is_some() { out.push(a) }
+        }
+    }
+    fn step(_m: Self, s: Route, a: Change) -> Option<Route> { reroute(s, a) }
+    fn check(_m: Self, s: Route, mut out: Vec<verify.FailureId>) { route_check(s, mut out) }
+}
+
+test "exhaust Route" {
+    let found = verify.spec<RouteModel, Route, Change>(RouteModel {}).try_explore(.{ name: "Route", deadlock: true })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        dbg("$states states $edges edges depth $depth")
+        let successes = Set.new<u8>()
+        for i in 0..states {
+            if found.space.get_cloned(i) is .Some(r) && r.step == .Playing {
+                let mode = if r.input_pin { 1u8 } else { 0u8 }
+                if r.output_pin { mode += 2 }
+                let _ = successes.insert(mode*3 + r.retry)
+            }
+        }
+        assert successes.len() == 12
+    } else { assert false }
+}
+
+impl verify.Named<Signal> for LineModel {
+    fn action_name(_m: Self, a: Signal) -> str { std.text.show(a) }
+}
+impl verify.Model<Line, Signal> for LineModel {
+    fn init(_m: Self, mut out: Vec<Line>) { out.push(Line {}) }
+    fn actions(_m: Self, s: Line, mut out: Vec<Signal>) {
+        for a in [Signal.Gateway, Signal.Router, Signal.Loaded, Signal.Registered, Signal.Drop, Signal.Up, Signal.Failure, Signal.Retry] {
+            if advance(s, a).is_some() { out.push(a) }
+        }
+    }
+    fn step(_m: Self, s: Line, a: Signal) -> Option<Line> { advance(s, a) }
+    fn check(_m: Self, s: Line, mut out: Vec<verify.FailureId>) { line_check(s, mut out) }
+}
+
+test "exhaust Line" {
+    let found = verify.spec<LineModel, Line, Signal>(LineModel {}).try_explore(.{ name: "Line", deadlock: true })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        dbg("$states states $edges edges depth $depth")
+        let reached = false
+        for i in 0..states {
+            if found.space.get_cloned(i) is .Some(l) && l.status == .Online { reached = true }
+        }
+        assert reached
+    } else { assert false }
+}

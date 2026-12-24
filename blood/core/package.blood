@@ -1,0 +1,5 @@
+Package {
+    name: "phone"
+    deps: [Dep { name: "xml", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

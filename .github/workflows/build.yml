@@ -52,6 +52,13 @@ jobs:
           name: jiojoin-swift-macos-arm64
           path: macos/dist/JioJoin-Swift-macos-arm64.zip
           if-no-files-found: error
+      - name: Test and bundle the native Blood client
+        run: bash scripts/blood-ci.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jiojoin-blood-macos-arm64
+          path: blood/dist/JioJoin-Blood-macos-arm64.zip
+          if-no-files-found: error
       - run: bun run package:mac
       - uses: actions/upload-artifact@v4
         with:
@@ -177,5 +184,5 @@ jobs:
           prerelease=""
           if [[ "$TAG" == *-* ]]; then prerelease="--prerelease"; fi
           gh release create "$TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --title "JioJoin Desktop $TAG" \
-            --notes "Updated audio engine with CoreAudio device recovery and call waiting fixes. Desktop for macOS 12+ (Apple silicon), Linux x64 and Windows x64. The optional SwiftUI beta ZIP requires macOS 13+ and a separate pairing slot. Run only one client at a time. See README for installation and limitations. No Apple notarisation." \
+            --notes "New Blood client ZIP for Apple silicon, macOS 15+. Install the matching Desktop DMG and use the JioJoin menu to copy your existing sign-in to Blood. Quit Desktop before opening Blood. Desktop for macOS 12+ (Apple silicon), Linux x64 and Windows x64. The optional SwiftUI beta ZIP requires macOS 13+ and a separate pairing slot. Run only one client at a time. See README for installation and limitations. No Apple notarisation." \
             $prerelease

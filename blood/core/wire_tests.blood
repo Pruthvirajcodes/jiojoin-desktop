@@ -1,0 +1,217 @@
+namespace phone
+
+test "mixed routes follow defaults in both directions and retry with fresh inventory" {
+    let a = Route { input_pin: true, step: .Playing, stale: false, software: true }
+    let b = Route { output_pin: true, step: .Playing, stale: false, software: true }
+    assert reroute(a, .Input).is_none()
+    assert reroute(b, .Output).is_none()
+    for changed in [reroute(a, .Output), reroute(b, .Input)] {
+        let r = changed ?? Route {}
+        assert r.step == .Refresh
+        assert reroute(r, .Opened).is_none()
+        assert (reroute(r, .Refreshed) ?? Route {}).software
+    }
+}
+
+test "split UTF-8, call id zero and multiple frames survive a read" {
+    let f = Frames {}
+    let out: Vec<Event> = []
+    let raw = "{\"event\":\"call\",\"state\":\"incoming\",\"direction\":\"in\",\"callId\":0,\"number\":\"ñ\"}\n{\"id\":2,\"ok\":true}\n"
+    let bytes: [u8] = raw
+    let pos = raw.find("ñ")? + 1
+    assert f.feed(bytes[0..pos], mut out)
+    assert out.is_empty()
+    assert f.feed(bytes[pos..], mut out)
+    assert out.len() == 2
+    assert out[0] is .Call(d) && d.number == "ñ" && d.id == 0
+    assert out[1] is .Reply { id: 2, ok: true, .. }
+}
+
+test "devices and unknown messages" {
+    let event = decode(r#"{"id":7,"ok":true,"devices":[{"name":"Brio","inputs":1,"outputs":0}]}"#)?
+    assert event is .Reply { devices, .. } && devices.len() == 1 && devices[0].input && !devices[0].output
+    assert decode(r#"{"event":"new"}"#)? is .Invalid
+}
+
+test "atomic preferences and call history persist" {
+    provide { std.sys.MemFs } {
+        let data = Saved { output: "USB" }
+        save("test.json", data)?
+        data.output = ""
+        data.recent.push(Recent { number: "100", incoming: true, seconds: 4 })
+        save("test.json", data)?
+        assert load("test.json")? == data
+    }
+}
+
+test "dial strings and wire escaping" {
+    assert dial_string("+91 98765-43210") == "09876543210"
+    assert dial_string("00919876543210") == "09876543210"
+    assert dial_string("+442071234567") == "00442071234567"
+    assert dial_string("123@host") == ""
+    let packet = encode(4, .Dial("*123#"), Saved {}, "example.invalid")
+    assert std.json.Cursor.new(packet).field("uri")?.as_str()? == "sip:*123%23@example.invalid;phone-context=example.invalid;user=phone"
+    let pick = encode(5, .Select, Saved { input: "a\"b" }, "")
+    assert std.json.Cursor.new(pick).field("input")?.as_str()? == "a\"b"
+}
+
+layer FakeRouter: Router {
+    fn get(_ip: str, _id: str, _op: Operation) -> str fails { std.sys.IoError } {
+        r#"<wap-provisioningdoc><characteristic type="appauth"><parm name="userpwd" value="a&amp;b"/><parm name="realm" value="example.invalid"/><parm name="username" value="unit"/></characteristic><parm name="public_user_identity" value="sip:test@example.invalid"/><parm name="uuid_value" value="12345678"/><parm name="realm" value="wrong"/></wap-provisioningdoc>"#
+    }
+}
+
+test "provision with a fake router, no OTP or management mutation" {
+    let g = Gateway { address: "192.168.1.1", local: "192.168.1.2" }
+    let id = "02:00:00:00:00:01"
+    provide { FakeRouter } {
+        let .Some(a) = provision(g, id) else { assert false; return }
+        assert a.domain == "example.invalid"
+        let packet = encode(1, .Register(a.fields.clone()), Saved {}, "")
+        assert std.json.Cursor.new(packet).field("password")?.as_str()? == "a&b"
+        assert std.json.Cursor.new(packet).field("authRealm")?.as_str()? == "example.invalid"
+    }
+    assert !provisioning_path(id).contains("op_type")
+    assert request_config("8.8.8.8", id, .Waiting).is_empty()
+    assert request_config(g.address, id, .Block("12&op=x")).is_empty()
+    assert request_config(g.address, id, .Waiting).contains("X-MacAddress")
+}
+
+fn message(mut s: State, id: u64, secondary: bool, phase: Phase) {
+    route_event(mut s, Dialog { id, secondary, phase, number: "test-$id", incoming: true, muted: false })
+}
+
+test "waiting call survives a line drop and a primary hangup" {
+    let s = State { now: 1000000000 }
+    message(mut s, 0, false, .Active)
+    message(mut s, 1, true, .Ringing)
+    assert controls(s, .Accept)
+    assert disconnected(mut s)
+    message(mut s, 0, false, .Idle)
+    assert has_dialog(s) && s.deferred && s.front.id == 1 && s.front.phase == .Ringing
+    assert !s.metering && s.check_audio_at == 0
+    message(mut s, 1, false, .Active)
+    s.now += 4000000000
+    message(mut s, 1, false, .Idle)
+    assert !has_dialog(s) && s.deferred
+    assert s.prefs.recent.len() == 2 && s.prefs.recent[1].seconds == 4
+}
+
+test "both swap snapshot orders preserve call identity across rollback and crash" {
+    for old_first in [true, false] {
+        let s = State { now: 1, ready: true }
+        message(mut s, 0, false, .Active)
+        message(mut s, 1, true, .Ringing)
+        if old_first { message(mut s, 0, true, .Active) }
+        message(mut s, 1, false, .Active)
+        if !old_first { message(mut s, 0, true, .Active) }
+        assert s.front.id == 1 && s.back.id == 0 && s.back.phase == .Held && controls(s, .Swap)
+        message(mut s, 0, false, .Active)
+        message(mut s, 1, true, .Ringing)
+        assert s.front.id == 0 && s.back.phase == .Ringing && controls(s, .Accept)
+        s.queued.push(.Dial("test"))
+        restart(mut s)
+        assert !s.ready && !has_dialog(s) && s.queued.is_empty() && !s.metering
+        assert s.prefs.recent.len() == 2 && s.devices.is_empty() && s.route.step == .Idle
+    }
+}
+
+test "missing speaker is retried and remote hold never reopens the microphone" {
+    let s = State { now: 1, prefs: Saved { input: "USB" } }
+    message(mut s, 0, false, .Active)
+    let e = decode(r#"{"id":42,"ok":true,"active":true,"speaker":false,"microphone":true}"#)?
+    let .Reply { bridge, .. } = e else { assert false; return }
+    bridge_result(mut s, bridge.healthy())
+    assert s.queued[1] is .Select && s.route.retry == 1 && s.check_audio_at > 0
+    bridge_result(mut s, true)
+    assert s.route.step == .Playing && s.route.software && s.check_audio_at == 0
+    let hold = decode(r#"{"event":"call","callId":0,"direction":"in","state":"active","remoteHeld":true}"#)?
+    let .Call(d) = hold else { assert false; return }
+    route_event(mut s, move d)
+    bridge_result(mut s, false)
+    assert !s.metering && s.route.step == .Idle && s.check_audio_at == 0
+}
+
+test "management replies distinguish false from missing and validate contact arguments" {
+    assert waiting_reply(r#"{"CallWaitingStatus":" NO "}"#)? == .Some(false)
+    assert waiting_reply(r#"{"callwaitingstatus":true}"#)? == .Some(true)
+    assert waiting_reply("{}")?.is_none()
+    assert ont(r#"{"ModelNum":"unit"}"#)?
+    assert !ont(r#"{"SerialNumber":"redacted"}"#)?
+    let list = blocked_reply(r#"{"items":[{"n":"+123-456"}, "+123456", "invalid"]}"#)?
+    assert list.len() == 1 && list[0] == "+123456"
+    let path = request_config("10.0.0.1", "00:00:00:00:00:01", .Unblock("+123456"))
+    assert path.contains("operation=del&contact=%2B123456")
+}
+
+test "a warmed meter batch allocates and copies no buffers" {
+    let events: Vec<Event> = []
+    let f = Frames {}
+    let bytes: [u8] = "{\"event\":\"level\",\"mic\":42,\"speaker\":3}\n"
+    assert f.feed(bytes, mut events)
+    events.clear()
+    let before = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let sum = 0u64
+    for _i in 0..512u64 {
+        assert f.feed(bytes, mut events)
+        if events.try_pop() is .Some(.Level(level)) { sum += level }
+    }
+    assert sum == 42 * 512
+    assert std.perf.heap_allocs() == before
+    assert std.perf.buffer_copies() == copies
+}
+
+test "framing refuses oversized messages and handles every split at the line boundary" {
+    let input: [u8] = "{\"event\":\"level\",\"mic\":5}\n{\"event\":\"devicesChanged\"}\n"
+    for i in 0..input.len {
+        let f = Frames {}
+        let v: Vec<Event> = []
+        assert f.feed(input[0..i], mut v)
+        assert f.feed(input[i..], mut v)
+        assert v.len() == 2 && v[0] is .Level(5) && v[1] is .Changed
+    }
+    let f = Frames {}
+    let v: Vec<Event> = []
+    let block = "x".repeat(8192)
+    for _i in 0..8u64 { assert f.feed(block, mut v) }
+    assert !f.feed("x\n", mut v)
+    assert v.is_empty()
+}
+
+test "gateway probe needs no Keychain lookup, provisioning still requires a valid device" {
+    let route = local_route("   gateway: 192.168.31.1\n interface: en0\n")
+    assert route is .Some(r) && r.address == "192.168.31.1" && r.iface == "en0"
+    assert local_route("gateway: 8.8.8.8\ninterface: en0").is_none()
+    assert local_route("gateway: 10.1.1.1\ninterface: utun3").is_none()
+    for ip in ["10.1.1", "10.1.1.256", "192.168.01.1", "10.0.0.1.", "172.32.0.1", "10.000.1.1"] {
+        assert !private_ip(ip)
+    }
+    assert request_config("10.0.0.1", "", .Probe).contains("/getONTDetails")
+    assert request_config("10.0.0.1", "", .Provision).is_empty()
+}
+
+test "reused output is bounded to one command and escapes arbitrary device names" {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let prefs = Saved { output: "USB \"out\"\n" }
+    assert encode_into(1, .Select, prefs, "", mut out)
+    assert std.json.Cursor.new(out.view_of()).field("output")?.as_str()? == prefs.output
+    assert !encode_into(2, .Dial("123"), prefs, "example.invalid\"}", mut out)
+    assert out.len() == 0
+    let allocations = std.perf.heap_allocs()
+    for i in 0..100u64 {
+        assert encode_into(i, .Mute(true), prefs, "", mut out)
+        assert encode_into(i, .Hold { id: 1, on: false }, prefs, "", mut out)
+    }
+    assert std.perf.heap_allocs() == allocations
+    assert out.to_str()? == "{\"id\":99,\"cmd\":\"hold\",\"callId\":1,\"on\":false}\n"
+}
+
+test "call history invalidates cached rows even when its length stays at 100" {
+    let s = State {}
+    for i in 0..100u64 { record(mut s, Slot { phase: .Ringing, number: "$i" }) }
+    let before = s.recent_rev
+    record(mut s, Slot { phase: .Active, number: "new" })
+    assert s.recent_rev > before && s.prefs.recent.len() == 100
+    assert s.prefs.recent[0].number == "1" && s.prefs.recent[99].number == "new"
+}
