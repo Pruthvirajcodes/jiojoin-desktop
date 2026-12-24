@@ -333,3 +333,16 @@ it("keeps both identities when engine promotion precedes the answer reply", asyn
   await f.controller.declineSecondary();
   expect(f.requests.at(-1)?.params).toEqual({ callId: 1 });
 });
+
+it("defers reconnect until the last of two calls ends", async () => {
+  const { LineController } = await import("../src/main/line/controller");
+  let active = true;
+  const line = new LineController({ hasActiveCall: () => active } as ConstructorParameters<typeof LineController>[0]);
+  const dispatch = vi.spyOn(line, "dispatch").mockImplementation(() => {});
+  line.networkChanged();
+  line.callEnded();
+  expect(dispatch).not.toHaveBeenCalled();
+  active = false;
+  line.callEnded();
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith({ type: "network-changed" });
+});

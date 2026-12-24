@@ -20,6 +20,7 @@ DEPS="$ENGINE_DIR/.deps/$TARGET"
 PREFIX="$DEPS/prefix"
 SRC="$DEPS/src"
 STAMP="$PREFIX/.built-v3"
+if [[ "$PLATFORM" == darwin ]]; then STAMP="$PREFIX/.built-v4"; fi
 
 if [[ -f "$STAMP" && "${1:-}" != "--force" ]]; then
   echo "deps: already built for $TARGET ($PREFIX)"
@@ -118,6 +119,9 @@ echo "deps: building pjproject $PJ_VER"
 tar -xzf "$CACHE/pjproject-$PJ_VER.tar.gz" -C "$SRC"
 PJ="$SRC/pjproject-$PJ_VER"
 patch -d "$PJ" -p1 < "$ENGINE_DIR/patches/pjproject-$PJ_VER-jio.patch"
+if [[ "$PLATFORM" == darwin ]]; then
+  patch -d "$PJ" -p1 < "$ENGINE_DIR/patches/coreaudio-id.patch"
+fi
 cp "$ENGINE_DIR/src/config_site.h" "$PJ/pjlib/include/pj/config_site.h"
 ( cd "$PJ" \
   && ./configure --prefix="$PREFIX" --disable-shared \

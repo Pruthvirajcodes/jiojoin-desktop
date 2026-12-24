@@ -84,10 +84,11 @@ static struct engine {
     pj_bool_t ring_on, ringback_on, waiting_on, meter_on, muted;
     uintptr_t meter_gen, test_tone_gen;
     pj_bool_t fallback;
+    unsigned recoveries;
     pj_bool_t ca_listening;
 
-    char input_name[PJMEDIA_AUD_DEV_INFO_NAME_LEN];
-    char output_name[PJMEDIA_AUD_DEV_INFO_NAME_LEN];
+    char input_name[PJMEDIA_AUD_DEV_INFO_NAME_LEN + 16];
+    char output_name[PJMEDIA_AUD_DEV_INFO_NAME_LEN + 16];
 } g;
 
 static void state_lock(void)
@@ -311,6 +312,16 @@ static void tone_create(const char *name, pjmedia_port **port,
     pjsua_conf_add_port(g.pool, *port, slot);
 }
 
+static void recover_audio_device(void *);
+static pj_bool_t audio_needed(void);
+static void retry_bridge(void)
+{
+    if (g.recoveries < 3 && audio_needed()) {
+        unsigned delay = 300u << g.recoveries++;
+        pjsua_schedule_timer2(&recover_audio_device, NULL, delay);
+    }
+}
+
 static pj_status_t ensure_audio(void);
 static void emit_audio_error(const char *, pj_status_t);
 
@@ -323,7 +334,7 @@ static void tone_start(pjmedia_port *port, pjsua_conf_port_id slot,
     pjmedia_tonegen_play(port, count, tones, loop ? PJMEDIA_TONEGEN_LOOP : 0);
     pj_status_t status = ensure_audio();
     if (status == PJ_SUCCESS) status = pjsua_conf_connect(slot, 0);
-    if (status != PJ_SUCCESS) emit_audio_error("tone", status);
+    if (status != PJ_SUCCESS) { emit_audio_error("tone", status); retry_bridge(); }
 }
 
 static void tone_stop(pjmedia_port *port, pjsua_conf_port_id slot)
@@ -424,47 +435,67 @@ static void emit_audio_error(const char *what, pj_status_t status)
 #ifdef __APPLE__
 /* PJMEDIA's negative default indices prefer the first duplex device, even
  * when that is a virtual loopback. Resolve each HAL default explicitly. */
-static pj_bool_t ca_name(AudioDeviceID id, char *name, size_t size)
-{
-    AudioObjectPropertyAddress addr = { kAudioObjectPropertyName,
-        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-    CFStringRef cf = NULL;
-    UInt32 len = sizeof(cf);
-    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &len, &cf) || !cf)
-        return PJ_FALSE;
-    pj_bool_t ok = CFStringGetCString(cf, name, size, kCFStringEncodingUTF8);
-    CFRelease(cf);
-    return ok;
-}
+extern AudioDeviceID jio_ca_device_id(unsigned index);
 
-static pj_bool_t ca_default(pj_bool_t input, char *name, size_t size)
+static AudioDeviceID ca_default(pj_bool_t input)
 {
     AudioObjectPropertyAddress addr = {
         input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     AudioDeviceID id = kAudioObjectUnknown;
     UInt32 len = sizeof(id);
-    return !AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &len, &id)
-        && id != kAudioObjectUnknown && ca_name(id, name, size);
+    return AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &len, &id)
+        ? kAudioObjectUnknown : id;
 }
 #endif
+
+/* Keep legacy pins readable. Only duplicate display names need a stable
+ * discriminator. Never persist or expose a raw hardware UID. */
+static void device_label(char *label, size_t size, const pjmedia_aud_dev_info *info,
+                         unsigned count, unsigned index)
+{
+    snprintf(label, size, "%s", info[index].name);
+#ifdef __APPLE__
+    for (unsigned j = 0; j < count; ++j) {
+        if (j == index || strcmp(info[j].name, info[index].name)) continue;
+        AudioObjectPropertyAddress addr = { kAudioDevicePropertyDeviceUID,
+            kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+        CFStringRef uid = NULL;
+        UInt32 len = sizeof(uid);
+        char bytes[1024];
+        if (!AudioObjectGetPropertyData(jio_ca_device_id(index), &addr, 0, NULL, &len, &uid) && uid) {
+            if (CFStringGetCString(uid, bytes, sizeof(bytes), kCFStringEncodingUTF8)) {
+                uint32_t tag = 2166136261u;
+                for (const unsigned char *p = (unsigned char *)bytes; *p; ++p)
+                    tag = (tag ^ *p) * 16777619u;
+                snprintf(label, size, "%s [%08x]", info[index].name, tag);
+            }
+            CFRelease(uid);
+        }
+        break;
+    }
+#endif
+}
 
 static int resolve_device(const pjmedia_aud_dev_info *info, unsigned count,
                           const char *name, pj_bool_t input, pj_bool_t *fallback)
 {
     unsigned i;
     if (*name) {
-        for (i = 0; i < count; ++i)
-            if ((input ? info[i].input_count : info[i].output_count) &&
-                !strcmp(info[i].name, name)) return (int)i;
+        for (i = 0; i < count; ++i) {
+            char label[sizeof(g.input_name)];
+            if (!(input ? info[i].input_count : info[i].output_count)) continue;
+            device_label(label, sizeof(label), info, count, i);
+            if (!strcmp(label, name)) return (int)i;
+        }
         *fallback = PJ_TRUE;
     }
 #ifdef __APPLE__
-    char current[256];
-    if (ca_default(input, current, sizeof(current))) {
+    AudioDeviceID current = ca_default(input);
+    if (current != kAudioObjectUnknown) {
         for (i = 0; i < count; ++i)
             if ((input ? info[i].input_count : info[i].output_count) &&
-                !strcmp(info[i].name, current)) return (int)i;
+                jio_ca_device_id(i) == current) return (int)i;
     }
     return PJMEDIA_AUD_INVALID_DEV;
 #else
@@ -524,13 +555,41 @@ static pj_status_t ensure_audio(void)
     return pjsua_snd_is_active() ? PJ_SUCCESS : apply_devices(PJ_TRUE);
 }
 
+static void on_call_media_state(pjsua_call_id call_id);
+
+static pj_bool_t audio_needed(void)
+{
+    return g.call != PJSUA_INVALID_ID || g.meter_on || g.ring_on ||
+           g.ringback_on || g.waiting_on;
+}
+
+/* Reopening a device does not recreate conference edges whose first
+ * connect failed. Reconcile from the current dialog, never a cached slot. */
+static pj_status_t restore_audio(void)
+{
+    pj_bool_t live = audio_needed() || pjsua_snd_is_active();
+    pj_status_t status = apply_devices(live);
+    if (status != PJ_SUCCESS || !live) return status;
+    if (g.ring_on && g.ring_slot >= 0) status = pjsua_conf_connect(g.ring_slot, 0);
+    if (g.ringback_on && g.ringback_slot >= 0) status = pjsua_conf_connect(g.ringback_slot, 0);
+    if (g.waiting_on && g.waiting_slot >= 0) {
+        pj_status_t st = pjsua_conf_connect(g.waiting_slot, 0);
+        if (st != PJ_SUCCESS) status = st;
+    }
+    if (g.meter_on) {
+        pj_status_t st = pjsua_conf_connect(0, g.null_slot);
+        if (st != PJ_SUCCESS) status = st;
+    }
+    if (g.call != PJSUA_INVALID_ID) on_call_media_state(g.call);
+    return status;
+}
+
 static void recover_audio_device(void *user_data)
 {
     PJ_UNUSED_ARG(user_data);
-    if (!g.meter_on && g.call == PJSUA_INVALID_ID && !g.ring_on && !g.ringback_on)
-        return;
-    pj_status_t status = apply_devices(PJ_TRUE);
-    if (status != PJ_SUCCESS) emit_audio_error("audio recovery failed", status);
+    if (!audio_needed()) return;
+    pj_status_t status = restore_audio();
+    if (status != PJ_SUCCESS) { emit_audio_error("audio recovery failed", status); retry_bridge(); }
 }
 
 static pj_status_t on_aud_dev_event(pjmedia_event *event, void *user_data)
@@ -559,63 +618,20 @@ static const char *ca_transport_label(UInt32 transport)
     }
 }
 
-static void ca_device_meta(const char *name, const char **transport_out, int *rate_out)
+static void ca_device_meta(unsigned index, const char **transport_out, int *rate_out)
 {
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 size = 0;
-    AudioDeviceID devs[64];
-    unsigned i, count;
-
-    *transport_out = NULL;
-    *rate_out = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr ||
-        size == 0)
-        return;
-    count = (unsigned)(size / sizeof(AudioDeviceID));
-    if (count > 64) { count = 64; size = count * sizeof(AudioDeviceID); }
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, devs) != noErr)
-        return;
-
-    for (i = 0; i < count; i++) {
-        CFStringRef cf_name = NULL;
-        UInt32 nsize = sizeof(cf_name);
-        AudioObjectPropertyAddress naddr = {
-            kAudioObjectPropertyName,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain
-        };
-        char buf[256];
-        if (AudioObjectGetPropertyData(devs[i], &naddr, 0, NULL, &nsize, &cf_name) != noErr ||
-            !cf_name)
-            continue;
-        buf[0] = '\0';
-        CFStringGetCString(cf_name, buf, sizeof(buf), kCFStringEncodingUTF8);
-        CFRelease(cf_name);
-        if (strcmp(buf, name) == 0) {
-            UInt32 transport = 0, tsize = sizeof(transport);
-            Float64 rate = 0;
-            UInt32 rsize = sizeof(rate);
-            AudioObjectPropertyAddress taddr = {
-                kAudioDevicePropertyTransportType,
-                kAudioObjectPropertyScopeGlobal,
-                kAudioObjectPropertyElementMain
-            };
-            AudioObjectPropertyAddress raddr = {
-                kAudioDevicePropertyNominalSampleRate,
-                kAudioObjectPropertyScopeGlobal,
-                kAudioObjectPropertyElementMain
-            };
-            if (AudioObjectGetPropertyData(devs[i], &taddr, 0, NULL, &tsize, &transport) == noErr)
-                *transport_out = ca_transport_label(transport);
-            if (AudioObjectGetPropertyData(devs[i], &raddr, 0, NULL, &rsize, &rate) == noErr)
-                *rate_out = (int)rate;
-            return;
-        }
-    }
+    AudioDeviceID id = jio_ca_device_id(index);
+    AudioObjectPropertyAddress addr = { kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 transport, len = sizeof(transport);
+    Float64 rate;
+    if (id == kAudioObjectUnknown) return;
+    if (!AudioObjectGetPropertyData(id, &addr, 0, NULL, &len, &transport))
+        *transport_out = ca_transport_label(transport);
+    addr.mSelector = kAudioDevicePropertyNominalSampleRate;
+    len = sizeof(rate);
+    if (!AudioObjectGetPropertyData(id, &addr, 0, NULL, &len, &rate))
+        *rate_out = (int)rate;
 }
 
 /* CoreAudio calls us on a foreign thread. Do no PJ work there. */
@@ -643,12 +659,11 @@ static void ca_poll(void *data)
     unsigned flags = atomic_exchange(&ca_changes, 0);
     if (flags) {
         jb b;
-        if ((flags & LIST_CHANGED) || g.fallback ||
+        if ((flags & LIST_CHANGED) || g.fallback || (audio_needed() && !pjsua_snd_is_active()) ||
             ((flags & INPUT_CHANGED) && !g.input_name[0]) ||
             ((flags & OUTPUT_CHANGED) && !g.output_name[0])) {
-            pj_bool_t live = pjsua_snd_is_active() || g.meter_on || g.ring_on || g.ringback_on;
-            pj_status_t status = apply_devices(live);
-            if (status != PJ_SUCCESS) emit_audio_error("route change", status);
+            pj_status_t status = restore_audio();
+            if (status != PJ_SUCCESS) { emit_audio_error("route change", status); retry_bridge(); }
         }
         jb_init(&b);
         jb_str(&b, "event", "devicesChanged", -1);
@@ -941,6 +956,7 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
     }
 
     g.call = call_id;
+    g.recoveries = 0;
     g.answered_elsewhere = PJ_FALSE;
     snprintf(g.remote_number, sizeof(g.remote_number), "%s", number);
     snprintf(g.remote_name, sizeof(g.remote_name), "%s", name);
@@ -951,8 +967,6 @@ static void on_incoming_call(pjsua_acc_id acc_id, pjsua_call_id call_id,
     ring_start();
 }
 
-static void on_call_media_state(pjsua_call_id call_id);
-
 static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
 {
     pjsua_call_info ci;
@@ -962,7 +976,12 @@ static void on_call_state(pjsua_call_id call_id, pjsip_event *e)
     /* The first state change of an outgoing call arrives inside
      * pjsua_call_make_call(), before it has returned the call id. */
     state_lock();
-    if (g.call == PJSUA_INVALID_ID && g.dialing) g.call = call_id;
+    if (g.call == PJSUA_INVALID_ID && g.dialing) {
+        state_unlock();
+        if (pjsua_call_get_info(call_id, &ci) != PJ_SUCCESS || ci.role != PJSIP_ROLE_UAC) return;
+        state_lock();
+        if (g.call == PJSUA_INVALID_ID && g.dialing) g.call = call_id;
+    }
     is_primary = (call_id == g.call);
     is_second = (call_id == g.second_call);
     state_unlock();
@@ -1145,13 +1164,22 @@ static void on_call_media_state(pjsua_call_id call_id)
         st_rx = ensure_audio();
         if (st_rx != PJ_SUCCESS) {
             emit_audio_error("call audio", st_rx);
+            retry_bridge();
             emit_call(call_id, &ci);
             return;
         }
         st_rx = pjsua_conf_connect(slot, 0);
-        st_tx = pjsua_conf_connect(0, slot);
+        /* Never transmit the microphone during early media or remote hold. */
+        if (ci.state >= PJSIP_INV_STATE_CONNECTING && status == PJSUA_CALL_MEDIA_ACTIVE)
+            st_tx = pjsua_conf_connect(0, slot);
+        else {
+            pjsua_conf_disconnect(0, slot);
+            st_tx = PJ_SUCCESS;
+        }
         if (st_rx != PJ_SUCCESS) emit_audio_error("speaker connect", st_rx);
         if (st_tx != PJ_SUCCESS) emit_audio_error("microphone connect", st_tx);
+        if (st_rx != PJ_SUCCESS || st_tx != PJ_SUCCESS) retry_bridge();
+        else g.recoveries = 0;
     } else if (slot != PJSUA_INVALID_ID) {
         pjsua_conf_disconnect(0, slot);
         pjsua_conf_disconnect(slot, 0);
@@ -1467,7 +1495,7 @@ static void cmd_dial(int id, pj_json_elem *a, pj_pool_t *pool)
         reply_status(id, "call", status);
         return;
     }
-    if (pjsua_call_is_active(call_id)) g.call = call_id;
+    /* on_call_state owns the slot, including synchronous disconnect. */
     state_unlock();
     reply_begin(&b, id, PJ_TRUE);
     jb_int(&b, "callId", call_id);
@@ -1481,7 +1509,7 @@ static void cmd_devices(int id)
     jb b;
 
     /* Pick up hot-plugged devices, but never interrupt active call audio. */
-    if (!pjsua_snd_is_active() && !g.meter_on) {
+    if (!pjsua_snd_is_active() && !audio_needed()) {
         if (apply_devices(PJ_FALSE) != PJ_SUCCESS)
             logf_(2, "audio route temporarily unavailable");
     }
@@ -1491,14 +1519,16 @@ static void cmd_devices(int id)
     jb_open(&b, "devices", '[');
     for (i = 0; i < count; i++) {
         jb_open(&b, NULL, '{');
-        jb_str(&b, "name", info[i].name, -1);
+        char label[sizeof(g.input_name)];
+        device_label(label, sizeof(label), info, count, i);
+        jb_str(&b, "name", label, -1);
         jb_int(&b, "inputs", (long)info[i].input_count);
         jb_int(&b, "outputs", (long)info[i].output_count);
 #ifdef __APPLE__
         {
             const char *transport = NULL;
             int rate = 0;
-            ca_device_meta(info[i].name, &transport, &rate);
+            ca_device_meta(i, &transport, &rate);
             if (transport) jb_str(&b, "transport", transport, -1);
             if (rate > 0) jb_int(&b, "sampleRate", rate);
         }
@@ -1508,6 +1538,33 @@ static void cmd_devices(int id)
     jb_close(&b, ']');
     jb_str(&b, "input", g.input_name, -1);
     jb_str(&b, "output", g.output_name, -1);
+    emit(&b);
+}
+
+/* Report actual bridge edges, not just SDP negotiation or RTP arrival. */
+static pj_bool_t feeds(pjsua_conf_port_id src, pjsua_conf_port_id dest)
+{
+    pjsua_conf_port_info info;
+    if (src < 0 || dest < 0 || pjsua_conf_get_port_info(src, &info) != PJ_SUCCESS)
+        return PJ_FALSE;
+    for (unsigned i = 0; i < info.listener_cnt; ++i)
+        if (info.listeners[i] == dest) return PJ_TRUE;
+    return PJ_FALSE;
+}
+
+static void cmd_audio_status(int id)
+{
+    pjsua_call_info ci;
+    pjsua_conf_port_id slot = PJSUA_INVALID_ID;
+    jb b;
+    if (g.call != PJSUA_INVALID_ID && pjsua_call_get_info(g.call, &ci) == PJ_SUCCESS)
+        audio_status(&ci, &slot, NULL);
+    reply_begin(&b, id, PJ_TRUE);
+    jb_bool(&b, "speaker", feeds(slot, 0));
+    jb_bool(&b, "microphone", feeds(0, slot));
+    jb_bool(&b, "ring", feeds(g.ring_slot, 0));
+    jb_bool(&b, "active", pjsua_snd_is_active());
+    jb_bool(&b, "fallback", g.fallback);
     emit(&b);
 }
 
@@ -1522,8 +1579,8 @@ static void cmd_set_devices(int id, pj_json_elem *a)
         pj_str_t v = jstr(a, "output");
         copy_str(g.output_name, sizeof(g.output_name), &v);
     }
-    status = apply_devices(pjsua_snd_is_active() || g.meter_on || g.ring_on || g.ringback_on);
-    if (status != PJ_SUCCESS) reply_status(id, "audio device", status);
+    status = restore_audio();
+    if (status != PJ_SUCCESS) { reply_status(id, "audio device", status); retry_bridge(); }
     else reply_simple(id);
 }
 
@@ -1582,6 +1639,18 @@ static pj_bool_t require_call(int id, pj_json_elem *a, pjsua_call_id *out_call)
     }
     reply_error(id, "no such call");
     return PJ_FALSE;
+}
+
+static void detach_audio(pjsua_call_id cid)
+{
+    pjsua_call_info ci;
+    pjsua_conf_port_id slot;
+    if (pjsua_call_get_info(cid, &ci) != PJ_SUCCESS) return;
+    audio_status(&ci, &slot, NULL);
+    if (slot != PJSUA_INVALID_ID) {
+        pjsua_conf_disconnect(0, slot);
+        pjsua_conf_disconnect(slot, 0);
+    }
 }
 
 static void swap_call_slots(void)
@@ -1670,7 +1739,7 @@ static pj_bool_t handle_command(char *line, unsigned len)
                 }
                 waiting_beep_stop();
                 swap_call_slots();
-                on_call_media_state(prev_primary);
+                detach_audio(prev_primary);
             } else {
                 ring_stop();
             }
@@ -1681,6 +1750,8 @@ static pj_bool_t handle_command(char *line, unsigned len)
                     swap_call_slots();
                     g.second_waiting = PJ_TRUE;
                     pjsua_call_reinvite(prev_primary, PJSUA_CALL_UNHOLD, NULL);
+                    on_call_media_state(prev_primary);
+                    on_call_media_state(cid);
                     waiting_beep_start();
                 } else if (g.call == cid) ring_start();
                 reply_status(id, "answer", status);
@@ -1704,12 +1775,14 @@ static pj_bool_t handle_command(char *line, unsigned len)
                 goto done;
             }
             swap_call_slots();
-            on_call_media_state(cur_primary);
+            detach_audio(cur_primary);
             status = pjsua_call_reinvite(cur_second, PJSUA_CALL_UNHOLD, NULL);
             if (status != PJ_SUCCESS) {
                 if (g.call == cur_second && g.second_call == cur_primary) {
                     swap_call_slots();
                     pjsua_call_reinvite(cur_primary, PJSUA_CALL_UNHOLD, NULL);
+                    on_call_media_state(cur_primary);
+                    on_call_media_state(cur_second);
                 }
                 reply_status(id, "swap", status);
             }
@@ -1752,6 +1825,8 @@ static pj_bool_t handle_command(char *line, unsigned len)
             if (status != PJ_SUCCESS) reply_status(id, "dtmf", status);
             else reply_simple(id);
         }
+    } else if (pj_strcmp2(&cmd, "audioStatus") == 0) {
+        cmd_audio_status(id);
     } else if (pj_strcmp2(&cmd, "devices") == 0) {
         cmd_devices(id);
     } else if (pj_strcmp2(&cmd, "setDevices") == 0) {

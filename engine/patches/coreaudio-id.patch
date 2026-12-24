@@ -1,0 +1,25 @@
+--- a/pjmedia/src/pjmedia-audiodev/coreaudio_dev.m
++++ b/pjmedia/src/pjmedia-audiodev/coreaudio_dev.m
+@@ -686,3 +686,22 @@
++#if COREAUDIO_MAC
++/* Resolve a global PJMEDIA index against the very same factory snapshot
++ * that ca_factory_create_stream uses. Do not infer this order from HAL. */
++AudioDeviceID jio_ca_device_id(unsigned index)
++{
++    pjmedia_aud_subsys *sub = pjmedia_get_aud_subsys();
++    unsigned i;
++    for (i = 0; i < sub->drv_cnt; ++i) {
++        pjmedia_aud_driver *drv = &sub->drv[i];
++        if (drv->f && drv->f->op == &factory_op && index >= drv->start_idx) {
++            struct coreaudio_factory *cf = (struct coreaudio_factory*)drv->f;
++            unsigned local = index - drv->start_idx;
++            if (local < cf->dev_count) return cf->dev_info[local].dev_id;
++        }
++    }
++    return kAudioObjectUnknown;
++}
++#endif
++
+ /* API: create default device parameter */
+ static pj_status_t ca_factory_default_param(pjmedia_aud_dev_factory *f,
+                                             unsigned index,

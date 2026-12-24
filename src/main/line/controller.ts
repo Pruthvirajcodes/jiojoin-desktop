@@ -65,6 +65,7 @@ export class LineController {
   }
 
   callEnded(): void {
+    if (this.deps.hasActiveCall()) return;
     const failure = this.pendingFailure;
     const networkChanged = this.pendingNetworkChange;
     this.pendingFailure = null;

@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { EngineProcess } from "../src/main/engine/process";
 import type { EngineEvent } from "../src/main/engine/protocol";
 import { buildDialUri, buildSipAccount } from "../src/main/router/provisioning";
@@ -437,6 +437,9 @@ describe.skipIf(!runnable)("engine on the wire", () => {
         header(message, "cseq") === "2 PRACK",
     );
 
+    await vi.waitFor(async () => {
+      expect(await engine.request("audioStatus")).toMatchObject({ ring: true, microphone: false });
+    });
     await engine.request("answer", { callId: incoming.callId });
     await nextEvent(
       (event): event is Extract<EngineEvent, { event: "call" }> =>
@@ -475,6 +478,13 @@ describe.skipIf(!runnable)("engine on the wire", () => {
         event.event === "call" && event.direction === "in" && event.state === "active",
     );
     expect(active.codec).toBe("AMR-WB");
+
+    for (const refresh of [false, true]) {
+      if (refresh) await engine.request("setDevices", { input: "", output: "" });
+      await vi.waitFor(async () => {
+        expect(await engine.request("audioStatus")).toMatchObject({ speaker: true, microphone: true, ring: false });
+      });
+    }
 
     gateway.send([
       `BYE ${contact} SIP/2.0`,
